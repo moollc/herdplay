@@ -1,0 +1,319 @@
+use super::{App, AppState};
+
+impl App {
+    pub(crate) fn find_pane(
+        &self,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<(usize, &crate::pane::PaneState)> {
+        self.state
+            .workspaces
+            .iter()
+            .enumerate()
+            .find_map(|(ws_idx, ws)| ws.pane_state(pane_id).map(|pane| (ws_idx, pane)))
+    }
+
+    pub(super) fn public_workspace_id(&self, ws_idx: usize) -> String {
+        self.state.workspaces[ws_idx].id.clone()
+    }
+
+    pub(super) fn public_tab_id(&self, ws_idx: usize, tab_idx: usize) -> Option<String> {
+        let ws = self.state.workspaces.get(ws_idx)?;
+        ws.tabs.get(tab_idx)?;
+        Some(format!("{}:{}", ws.id, tab_idx + 1))
+    }
+
+    pub(super) fn public_pane_id(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<String> {
+        let ws = self.state.workspaces.get(ws_idx)?;
+        let pane_number = ws.public_pane_number(pane_id)?;
+        Some(format!("{}-{pane_number}", ws.id))
+    }
+
+    pub(super) fn parse_workspace_id(&self, id: &str) -> Option<usize> {
+        self.state.parse_workspace_id(id)
+    }
+
+    pub(super) fn parse_tab_id(&self, id: &str) -> Option<(usize, usize)> {
+        if let Some(rest) = id.strip_prefix("t_") {
+            let (ws_raw, tab_raw) = rest.rsplit_once('_')?;
+            let ws_idx = self.parse_workspace_id(ws_raw)?;
+            let tab_idx = tab_raw.parse::<usize>().ok()?.checked_sub(1)?;
+            self.state.workspaces.get(ws_idx)?.tabs.get(tab_idx)?;
+            return Some((ws_idx, tab_idx));
+        }
+
+        let (ws_raw, tab_raw) = id.rsplit_once(':')?;
+        let ws_idx = self.parse_workspace_id(ws_raw)?;
+        let tab_idx = tab_raw.parse::<usize>().ok()?.checked_sub(1)?;
+        self.state.workspaces.get(ws_idx)?.tabs.get(tab_idx)?;
+        Some((ws_idx, tab_idx))
+    }
+
+    pub(super) fn parse_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
+        self.state.parse_pane_id(id)
+    }
+
+    pub(super) fn parse_reporting_pane_id(&self, id: &str) -> Option<crate::layout::PaneId> {
+        self.state.parse_reporting_pane_id(id)
+    }
+}
+
+impl AppState {
+    fn parse_workspace_id(&self, id: &str) -> Option<usize> {
+        self.workspaces
+            .iter()
+            .position(|workspace| workspace.id == id)
+            .or_else(|| id.strip_prefix("w_")?.parse::<usize>().ok()?.checked_sub(1))
+            .or_else(|| id.parse::<usize>().ok()?.checked_sub(1))
+    }
+
+    fn raw_pane_id(&self, raw: u32) -> crate::layout::PaneId {
+        self.pane_id_aliases
+            .get(&raw)
+            .copied()
+            .unwrap_or_else(|| crate::layout::PaneId::from_raw(raw))
+    }
+
+    /// Resolve a pane target: an internal id ("p_<n>", "p_<ws>_<n>"), a
+    /// public id ("<workspace_id>-<number>"), or an assigned pane name
+    /// ("Olivia", "Olivia-2", case-insensitive). Id forms win over names;
+    /// generated workspace ids never look like names, so the forms cannot
+    /// collide in practice.
+    pub(super) fn parse_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
+        if let Some(rest) = id.strip_prefix("p_") {
+            if let Some((ws_raw, pane_raw)) = rest.rsplit_once('_') {
+                let ws_idx = self.parse_workspace_id(ws_raw)?;
+                let pane_id = self.raw_pane_id(pane_raw.parse::<u32>().ok()?);
+                self.workspaces.get(ws_idx)?.pane_state(pane_id)?;
+                return Some((ws_idx, pane_id));
+            }
+
+            let pane_id = self.raw_pane_id(rest.parse::<u32>().ok()?);
+            return self
+                .workspace_index_for_pane(pane_id)
+                .map(|ws_idx| (ws_idx, pane_id));
+        }
+
+        self.parse_public_pane_id(id)
+            .or_else(|| self.pane_by_assigned_name(id))
+    }
+
+    /// Resolve a pane that is reporting about itself.
+    ///
+    /// Every other lookup answers with the space a pane is in, because every
+    /// other caller has something to do there. A report has nothing to do
+    /// there: it carries what the agent knows about itself, and the terminal
+    /// that takes it is found by pane alone. An agent set down has no place in
+    /// a layout and is otherwise a whole agent, so this is the lookup that
+    /// finds it — without it a set-down agent's report is answered with "no
+    /// such pane", and the session id it was reporting is the one thing a
+    /// restart needs to bring that agent back where it left off.
+    pub(super) fn parse_reporting_pane_id(&self, id: &str) -> Option<crate::layout::PaneId> {
+        if let Some((_, pane_id)) = self.parse_pane_id(id) {
+            return Some(pane_id);
+        }
+        let raw = id.strip_prefix("p_")?.parse::<u32>().ok()?;
+        let pane_id = self.raw_pane_id(raw);
+        self.detached_agents
+            .iter()
+            .any(|detached| detached.pane_id == pane_id)
+            .then_some(pane_id)
+    }
+
+    fn parse_public_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
+        let (ws_raw, pane_number_raw) = id.rsplit_once('-')?;
+        let ws_idx = self.parse_workspace_id(ws_raw)?;
+        let pane_number = pane_number_raw.parse::<usize>().ok()?;
+        let ws = self.workspaces.get(ws_idx)?;
+        let pane_id = ws
+            .public_pane_numbers
+            .iter()
+            .find_map(|(pane_id, number)| (*number == pane_number).then_some(*pane_id))?;
+        Some((ws_idx, pane_id))
+    }
+
+    fn pane_by_assigned_name(&self, name: &str) -> Option<(usize, crate::layout::PaneId)> {
+        let terminal_id = crate::pane_names::assigned_names(&self.terminals)
+            .into_iter()
+            .find_map(|(terminal_id, assigned)| {
+                assigned.eq_ignore_ascii_case(name).then_some(terminal_id)
+            })?;
+        self.workspaces.iter().enumerate().find_map(|(ws_idx, ws)| {
+            ws.tabs.iter().find_map(|tab| {
+                tab.panes.iter().find_map(|(pane_id, pane)| {
+                    (pane.attached_terminal_id == terminal_id).then_some((ws_idx, *pane_id))
+                })
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{config::Config, workspace::Workspace};
+
+    fn test_app() -> super::App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = super::App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("test")];
+        app.state.ensure_test_terminals();
+        app
+    }
+
+    #[test]
+    fn parse_pane_id_resolves_assigned_names_case_insensitively() {
+        let app = test_app();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].terminal_id(pane_id).unwrap();
+        let name = crate::pane_names::assigned_names(&app.state.terminals)
+            .remove(terminal_id)
+            .unwrap();
+
+        assert_eq!(app.parse_pane_id(&name), Some((0, pane_id)));
+        assert_eq!(app.parse_pane_id(&name.to_lowercase()), Some((0, pane_id)));
+        assert_eq!(app.parse_pane_id("NoSuchName"), None);
+    }
+
+    #[test]
+    fn explicit_pane_ids_still_resolve() {
+        let app = test_app();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let public_id = app.public_pane_id(0, pane_id).unwrap();
+
+        assert_eq!(app.parse_pane_id(&public_id), Some((0, pane_id)));
+    }
+
+    #[test]
+    fn an_agent_set_down_can_still_be_found_by_what_it_reports_about_itself() {
+        let mut app = test_app();
+        let pane_id = crate::layout::PaneId::from_raw(4242);
+        let terminal_id = crate::terminal::TerminalId::alloc();
+        app.state
+            .detached_agents
+            .push(crate::app::state::DetachedAgent {
+                pane_id,
+                pane: crate::pane::PaneState::new(terminal_id),
+            });
+        let reported_id = format!("p_{}", pane_id.raw());
+
+        // A set-down agent has no place in a layout, so every lookup that
+        // answers with one turns its reports away. Its session id arrives on
+        // one of those reports, and without it a restart cannot bring the agent
+        // back where it left off.
+        assert_eq!(app.parse_pane_id(&reported_id), None);
+        assert_eq!(app.parse_reporting_pane_id(&reported_id), Some(pane_id));
+        assert_eq!(app.parse_reporting_pane_id("p_999999"), None);
+    }
+
+    #[test]
+    fn a_pane_in_a_layout_reports_as_itself() {
+        let app = test_app();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+
+        assert_eq!(
+            app.parse_reporting_pane_id(&format!("p_{}", pane_id.raw())),
+            Some(pane_id)
+        );
+    }
+    #[test]
+    #[cfg(unix)]
+    fn repeated_handoff_aliases_follow_terminals_including_detached_agents() {
+        use crate::layout::PaneId;
+        use crate::terminal::{TerminalId, TerminalRuntimeRegistry};
+        let mut app = test_app();
+        let original = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal = app.state.workspaces[0]
+            .terminal_id(original)
+            .unwrap()
+            .clone();
+        let detached_raw = PaneId::alloc();
+        let detached_terminal = TerminalId::alloc();
+        app.state
+            .detached_agents
+            .push(crate::app::state::DetachedAgent {
+                pane_id: detached_raw,
+                pane: crate::pane::PaneState::new(detached_terminal.clone()),
+            });
+        app.state.ensure_test_terminals();
+        let original_report = format!("p_{}", original.raw());
+        let detached_report = format!("p_{}", detached_raw.raw());
+        // The first live generation already had an alias collision. The live
+        // process's original id must retain its original terminal binding.
+        let mut visible = crate::workspace::Workspace::test_new("generation");
+        let actual = visible.tabs[0].root_pane;
+        visible.tabs[0]
+            .panes
+            .get_mut(&actual)
+            .unwrap()
+            .attached_terminal_id = terminal.clone();
+        app.state.pane_id_aliases.insert(original.raw(), actual);
+        app.state.workspaces = vec![visible];
+        for _ in 0..3 {
+            let snapshot = crate::persist::capture(&app.state, &TerminalRuntimeRegistry::new());
+            let json = serde_json::to_string(&snapshot).unwrap();
+            let mut snapshot: crate::persist::SessionSnapshot =
+                serde_json::from_str(&json).unwrap();
+            assert_eq!(snapshot.handoff_pane_terminals[&original.raw()], terminal);
+            // Reproduce an older server's collision: a current layout id
+            // points elsewhere, but an inherited alias already owns that id.
+            let mut unrelated = serde_json::to_value(
+                snapshot.workspaces[0].tabs[0]
+                    .panes
+                    .values()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            unrelated["terminal_id"] = serde_json::to_value(&detached_terminal).unwrap();
+            snapshot.workspaces[0].tabs[0]
+                .panes
+                .insert(original.raw(), serde_json::from_value(unrelated).unwrap());
+            let mut next = crate::workspace::Workspace::test_new("next generation");
+            let next_pane = next.tabs[0].root_pane;
+            next.tabs[0]
+                .panes
+                .get_mut(&next_pane)
+                .unwrap()
+                .attached_terminal_id = terminal.clone();
+            let next_detached = PaneId::alloc();
+            app.state.workspaces = vec![next];
+            app.state.detached_agents[0].pane_id = next_detached;
+            app.state.pane_id_aliases = crate::persist::handoff_pane_aliases(
+                &snapshot,
+                &app.state.workspaces,
+                &app.state.detached_agents,
+            );
+            assert_eq!(
+                app.parse_reporting_pane_id(&original_report),
+                Some(next_pane)
+            );
+            assert_eq!(
+                app.parse_reporting_pane_id(&detached_report),
+                Some(next_detached)
+            );
+            assert_eq!(
+                app.state.terminal_id_for_any_pane(next_detached),
+                Some(detached_terminal.clone())
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_reserves_alias_namespace_before_new_pane_allocations() {
+        use crate::layout::PaneId;
+        let held = PaneId::alloc().raw() + 32;
+        PaneId::reserve_through(held).unwrap();
+        assert!(PaneId::alloc().raw() > held);
+        assert!(PaneId::reserve_through(u32::MAX).is_err());
+    }
+}

@@ -1,0 +1,69 @@
+HerdPlay notices
+================
+
+HerdPlay is a terminal workspace manager for AI coding agents. It is built on Herdr, the open source agent
+multiplexer, and on the motionharvest copy of it. This file lists whose work HerdPlay builds on and how each part is
+licensed. The full licence text is in LICENSE.
+
+Herdr (the original)
+--------------------
+Project: https://github.com/ogulcancelik/herdr (the project also lives at https://github.com/herdrdev/herdr),
+by Ogulcan Celik and contributors. Contact listed by the project: hey@herdr.dev.
+Licence history of the original: AGPL-3.0-or-later with a commercial option from the first release until July 2026,
+then Apache-2.0 from commit cd5ea1be (22 July 2026).
+HerdPlay's code descends from the AGPL-era Herdr through the motionharvest copy below, so HerdPlay is distributed
+under AGPL-3.0-or-later. Later fixes from the Apache-2.0 era were ported mostly as HerdPlay's own implementation of the
+same behaviour; they are listed below with the original commit ids, and the parts that are copied from the original
+code are named in the next section. The Apache License 2.0 text is in LICENSE-APACHE-2.0.
+
+The LICENSE file opens with the original project's statement that a commercial licence is also available. That
+commercial option belongs to the original Herdr project. HerdPlay does not offer commercial licences, and the contact
+named there does not speak for HerdPlay.
+
+motionharvest/herdr
+-------------------
+Project: https://github.com/motionharvest/herdr, a fork of the original Herdr. HerdPlay started from this copy.
+Credit to Aaron Sherrill, the author of most of its history (sidebar tabs and workspace cards, drag and drop of panes
+and agents, Black Box link ownership), and to Pedro, who wrote the notice delay, the detection backport, metadata safe
+pending alerts, the optional focus acknowledgement and the minimap defaults. Relevant commits in that project:
+b41e2cfb, 02258e4c, de631844, 740faaba (18 October 2026) and f7bcaf3e (8 October 2026).
+
+Changes ported from the original Herdr
+--------------------------------------
+- Keep a slow server's socket: original commit `ff5881ef`, 2026-10-23
+- Retry interrupted handoff manifest reads: original commit `e8d7d970`, 2026-11-20
+- Sync session saves before replacement: original commit `6b1f9f6c`, 2026-10-11
+- Keep accepting API connections after a transient error: original commit `bde45262`, 2026-09-26
+- Ignore transient zero-sized terminal samples: original commit `143bf5fd`, 2026-10-16
+- Bound Linux clipboard helper operations: original commit `de8503c1`, 2026-10-27
+- Respect XDG OpenCode integration paths: original commit `2713feb5`, 2026-10-27
+- Tell Fish that the terminal reflows prompts: original commit `1b23719b`, 2026-10-07
+- Show the configured prefix on the welcome screen: original commit `dbdb8dc8`, 2026-09-29
+- Add uppercase word motions to copy mode: original commit `fd0e4ff4`, 2026-08-06
+- Recognize Claude questions in named sessions: original commit `9c38bbc6`, 2026-10-13
+- Honor physical Ctrl chords on non-Latin layouts: original commit `abf0d07c`, 2026-10-08
+
+Parts copied from the original Herdr (Apache License 2.0)
+---------------------------------------------------------
+These parts are copied from, or follow very closely, the original Herdr code, and were adapted to HerdPlay. They are
+used under the Apache License 2.0 (LICENSE-APACHE-2.0), and the files named here were changed from the original.
+- Original abf0d07c (8 October 2026), src/input/parse.rs: the Ctrl remap block for physical Ctrl chords on non Latin
+  layouts, its comment and condition, and the test vectors of the matching test.
+- Original 9c38bbc6 (13 October 2026), src/detect/agents/claude_code.rs: the task summary pattern, the marker set and
+  the overflow shape that recognise a Claude question in a named session (the character classes are respelled).
+- Original 2713feb5 (27 October 2026), src/integration/mod.rs: the lookup order of the opencode folder and the
+  matching test lines.
+
+Third party components shipped in this repository
+-------------------------------------------------
+- libghostty-vt (vendor/libghostty-vt), MIT licence, Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
+  Its licence is vendor/libghostty-vt/LICENSE.
+- JetBrains Mono font (website/assets), SIL Open Font License 1.1, Copyright 2020 The JetBrains Mono Project
+  Authors (https://github.com/JetBrains/JetBrainsMono). Its licence is website/assets/jbm-OFL.txt.
+- Rust crates are listed in Cargo.lock; each keeps its own licence.
+
+Source code
+-----------
+The complete source of HerdPlay, including any modified version, is in this repository. HerdPlay is free software:
+you may redistribute and modify it under the terms of the GNU Affero General Public License version 3 or any later
+version. It comes with no warranty.

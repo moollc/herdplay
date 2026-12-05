@@ -1,0 +1,177 @@
+---
+title: Agents
+description: See what Herdr can detect, how agent state works, and how integrations improve it.
+---
+
+Herdr is built for running more than one coding agent at a time. Each agent stays in a real terminal pane with its shell, logs, prompts, and running processes intact. Herdr tracks which panes contain agents, rolls their state up to tabs and workspaces, and lets you jump straight to the pane that needs attention instead of polling every terminal by hand.
+
+## Supported agents
+
+Automatic detection works out of the box for common coding agents.
+
+| Agent | Idle / done | Working | Blocked |
+| --- | --- | --- | --- |
+| Pi | yes | yes | partial |
+| Claude Code | yes | yes | yes |
+| Codex | yes | yes | yes |
+| Droid | yes | yes | yes |
+| Amp | yes | yes | yes |
+| OpenCode | yes | yes | yes |
+| Grok CLI | yes | yes | yes |
+| Hermes Agent | yes | yes | yes |
+| Kilo Code CLI | yes | yes | yes |
+| Cursor Agent | yes | yes | yes |
+| Antigravity CLI | yes | yes | yes |
+| Kimi Code CLI | yes | yes | yes |
+| Kiro CLI | yes | yes | no |
+| GitHub Copilot CLI | yes | yes | yes |
+| Qoder CLI | yes | yes | yes |
+
+Detected but less thoroughly tested: Gemini CLI and Cline.
+
+Unsupported agents still run normally as terminal processes. They just may not get rich state unless you add an integration or report state over the socket API.
+
+## How detection works
+
+Herdr combines three signals:
+
+1. foreground process detection
+2. terminal output heuristics
+3. integration session identity or state reports
+
+Process detection tells Herdr which pane owns an agent. Heuristics infer native agent state from terminal screen snapshots. Claude Code, Codex, Droid, OpenCode, and Grok integrations provide session identity for restore; Pi, OMP, GitHub Copilot CLI, Kimi Code CLI, Hermes Agent, Qoder CLI, and custom socket integrations can report state when they define state outside the native terminal UI.
+
+Herdr can run inside tmux as the outer terminal environment. Agent detection does not inspect tmux sessions launched inside a Herdr pane. If a shell framework auto-enters tmux inside Herdr, Herdr sees `tmux` as the pane process instead of the agent behind it.
+
+## State rollups
+
+The sidebar rolls state upward.
+
+A blocked agent makes its pane, tab, and workspace look blocked. A working agent makes the workspace look active. A done agent stays visible until you view it.
+
+This is the main Herdr workflow: start several agents, let them work in parallel, and use the sidebar to see which project needs a decision, which one is still running, and which one is ready to review.
+
+## Direct integrations
+
+Install integrations for agents that expose hooks or plugins:
+
+```bash
+herdr integration install pi
+herdr integration install omp
+herdr integration install claude
+herdr integration install codex
+herdr integration install copilot
+herdr integration install droid
+herdr integration install kimi
+herdr integration install opencode
+herdr integration install hermes
+herdr integration install qodercli
+herdr integration install grok
+```
+
+Check installed integration versions:
+
+```bash
+herdr integration status
+```
+
+Show only outdated integrations:
+
+```bash
+herdr integration status --outdated-only
+```
+
+## Custom agent labels
+
+You can rename an agent target for display:
+
+```bash
+herdr agent rename 1-1 reviewer
+herdr agent rename reviewer --clear
+```
+
+Targets accept terminal IDs, unique agent names, detected or reported agent labels, and legacy pane IDs.
+
+## Custom status labels
+
+Integrations can report a visual status label without changing semantic state.
+
+```bash
+herdr pane report-agent 1-1 \
+  --source custom:indexer \
+  --agent docs-bot \
+  --state working \
+  --custom-status indexing
+```
+
+`state` controls waits, notifications, and rollups. `custom-status` is only display text.
+
+## Start agents from the CLI
+
+Use `herdr agent ...` commands when you want a terminal to be treated as an agent target. Agent targets show up in `agent list`, can be read or sent input by agent name, can be waited on by agent state, and can be directly attached.
+
+Spawn an agent into Herdr from a script:
+
+```bash
+herdr agent start reviewer --cwd ~/project --split right -- pi
+```
+
+Give any harness its own Herdr-managed worktree without adding a harness-specific worktree flag:
+
+```bash
+herdr agent start reviewer --cwd ~/project --worktree -- codex
+```
+
+If the start directory is already a linked worktree, Herdr starts the agent there and does not create another checkout.
+
+The agent name is also the quickest landing target:
+
+```bash
+herdr agent worktree land reviewer
+```
+
+The agent table's Directory column shows the parent folder and the current folder as `parent/current`, so `~/lab/herdr` reads `lab/herdr`. The table shows the current run duration while the agent is working. When it becomes idle, that duration freezes and idle age starts counting. Click a heading to sort the rows: name, summary, directory, kind, and git status go A–Z; Run and Idle go longest first. The sort is the same session-wide order a drag writes, so new agents still append at the bottom. A row that is not a linked worktree offers `Delete agent`, which ends the agent and closes the pane it was in. `Delete agent + worktree` stays at the bottom of the same menu and is grayed out unless that agent's directory is a linked worktree. Choosing it removes that agent's checkout, even when the space holding the row has no saved worktree membership. In a linked worktree, the menu also offers land onto the parent checkout's current branch. Choosing it prompts that agent with `Land this clean branch by running \`herdr agent worktree land\``. Land is grayed out when the worktree already shares the parent branch's commit and has nothing left to land, or when the agent is not in a linked worktree directory. `herdr agent worktree land` lands the folder that agent is in. The `!` in Git Status means that checkout has uncommitted files. Deleting a landed checkout is a routine confirmation. Uncommitted files or a latest commit that is not on the parent checkout get a warning that the worktree has changes that are not landed. Composer-launched editing agents use the same managed-worktree path when the Worktree box between Directory and Agent is checked and their chosen directory is a repository. That start stays hidden and opens in peek over the current layout. Escape or EXIT leaves the peek. Split, zoom, and the pane right-click menu apply to the peeked agent, not the pane underneath. The hidden row still opens the agent menu, including Land, `Refresh Summary`, and `Delete agent + worktree`. Summary follows a pane that sets the window title with OSC 0 or OSC 2, which is how Grok updates a host terminal tab while it works. Until that title arrives, the first typed prompt stays. `Refresh Summary` reads the current prompt into the Summary column. Later prompts do not overwrite it on their own. Turn on Settings → experiments → `refresh summary with grok` (or `[ui] refresh_summary_with_grok`) to have that command start a headless `grok -p` session that names the latest user request. The column says `refreshing summary` until it returns. The prompt next to that checkbox is `[ui] refresh_summary_prompt`. Drag the row, or the peeked pane name, onto the layout behind it to dock: an edge splits, the middle replaces. The name on a peeked pane, or on the only pane in a space, is the same handle as a split pane name: drop it on another space to dock it there. `+ new` still will not fly out the last pane of a space. Clear the box to start in that directory; the new agent is cut in beside the pane that had focus.
+
+You can place that agent in a specific workspace or tab:
+
+```bash
+herdr agent start docs --workspace 1 --tab 1-1 -- claude
+```
+
+Use `herdr pane ...` commands for ordinary terminals, servers, tests, shells, and low-level terminal input. For example, use `pane split` and `pane run` for `cargo test`, not `agent start`, unless that terminal is intentionally being treated as an agent target.
+
+## Attach directly to an agent
+
+Attach your current terminal to one agent terminal instead of the full Herdr UI:
+
+```bash
+herdr agent attach reviewer
+```
+
+Detach with `ctrl+b q`. Send a literal `ctrl+b` with `ctrl+b ctrl+b`.
+
+Scroll with the mouse wheel or plain page up/page down. Normal input jumps back to the bottom.
+
+Use `--takeover` if another direct attach client already owns input:
+
+```bash
+herdr agent attach reviewer --takeover
+```
+
+Use `herdr terminal attach <terminal_id>` when you want the same direct attach behavior for a non-agent terminal.
+
+## First-task orientation
+
+Agents started by the composer or Commander receive a short Herdr orientation with their first task. It names their own pane and terminal, current location (or detached state), working directory and Git checkout, and readable instructions, skill and code index paths. It directs them to live help and lists for capabilities and peers. Follow-up tasks and restored or resumed sessions do not receive another orientation. An idle fresh start receives it with its first nonblank `agent prompt`, Commander message, or `pane run` task.
+
+Use the explicit fresh launch contract from the CLI:
+
+```bash
+herdr --session team agent start reviewer --conversation new --task "review the parser tests" --cwd ~/project -- claude
+```
+
+With `--conversation new`, argv must be one known harness executable, including an absolute executable path. `--session` remains the top-level named Herdr instance selector, so it can be combined safely with conversation intent. Omit `--task` to start idle. A replacement started this way is a fresh conversation even if the previous agent has exited. Native resume or continue argv remains literal; do not declare it new. `--conversation resume` and the default `unknown` preserve literal argv and do not accept a separate `--task`.
+
+Raw keyboard input, paste, `agent send`, `pane send-text`, arbitrary keys, opaque argv and shell-launched agents have no reliable first-task boundary; they retain their existing behavior. Fresh Codex conversations use the installed Herdr SessionStart hook to receive startup context before literal input submits a task, including external panels with alternate model backends. Install the integration in the client’s `CODEX_HOME`; the client must support SessionStart `additionalContext`. Navigation keys and empty sends preserve pending semantic delivery. Nonblank literal text suppresses any still-pending fallback so it cannot appear on a later follow-up. Use structured task delivery consistently when first-task orientation matters. Only Auto's `/who` first-task slash command can receive orientation as an argument; other first-task slash commands return an error so their command semantics are preserved. Later slash commands pass through normally.
+
+Orientation is a delivery-time snapshot. Tab and pane addresses can change after closes or moves; use terminal identity and live lists. Queue admission is atomic for paste plus Enter, but it does not acknowledge model consumption. Crash recovery cannot guarantee exactly-once model acceptance.

@@ -1,0 +1,577 @@
+---
+title: Configuration
+description: Configure Herdr keybindings, themes, sidebar behavior, notifications, and advanced options.
+---
+
+Herdr works without a config file. Add one when you want custom keys, themes, sidebar settings, notifications, or advanced behavior.
+
+## Config file
+
+Herdr reads config from:
+
+```text
+~/.config/herdr/config.toml
+```
+
+Print the full default config:
+
+```bash
+herdr --default-config
+```
+
+Save it as your config if you want a complete starting point:
+
+```bash
+herdr --default-config > ~/.config/herdr/config.toml
+```
+
+If a config value is invalid, Herdr falls back to a safe default and shows a startup warning.
+
+Herdr shows first-run setup when `onboarding` is missing or true. Continuing from onboarding writes `onboarding = false` and opens settings on the integrations tab. Set it when you want to skip that flow after setup.
+
+```toml
+onboarding = false
+```
+
+## Update channel
+
+Direct installs use the stable update channel by default.
+
+```toml
+[update]
+channel = "stable"
+```
+
+Set `channel = "preview"` to make `herdr update` install preview builds from the current development branch. Homebrew, mise, and Nix installs ignore the preview channel and update through their package managers.
+
+## Reload config
+
+Reload a running server after editing `config.toml`:
+
+```bash
+herdr server reload-config
+```
+
+You can also open the global menu in Herdr and choose `reload config`.
+
+Reload applies most UI settings without restarting panes. Startup-only settings still need a restart.
+
+## Terminal defaults
+
+Set the executable Herdr uses for newly created interactive panes:
+
+```toml
+[terminal]
+default_shell = "nu"
+```
+
+When unset or empty, Herdr uses `$SHELL`, then `/bin/sh`. This is an executable name or path, not a shell command line. Existing panes keep their current shell until they are recreated. Command panes still run through `/bin/sh -c`; detached custom command keybindings use Herdr's existing `/bin/sh -lc` path.
+
+Set how Herdr starts newly created interactive pane shells:
+
+```toml
+[terminal]
+shell_mode = "auto"
+```
+
+`shell_mode = "auto"` starts login shells on macOS so login-only PATH setup such as `/usr/libexec/path_helper` and Homebrew shell initialization runs in new panes. On other platforms, it keeps the existing non-login shell behavior. Use `"login"` to force login-shell startup, or `"non_login"` to opt out. Command panes, detached custom command keybindings, and explicit argv launches keep their existing command execution paths.
+
+Set the working directory policy for new panes, tabs, and workspaces:
+
+```toml
+[terminal]
+new_cwd = "follow"
+```
+
+`new_cwd = "follow"` keeps the default behavior and inherits the source pane or workspace. When there is no source workspace, Herdr starts in `$HOME`. Use `"home"` to always start in `$HOME`, `"current"` to use Herdr's process directory, or a fixed path such as `"~/Projects"`. Explicit `--cwd` values from the CLI or socket API still take precedence.
+
+## PowerShell on WSL
+
+Herdr normally reads a pane's working directory from `/proc`. That does not work for Windows shells started from WSL: `powershell.exe` runs as a real Windows process behind a relay stub whose `/proc` entry stays at the directory it was launched from, so a `Set-Location` inside PowerShell is invisible and a new pane opens in the old directory.
+
+PowerShell can report its own location with OSC 7 instead. Print the profile snippet and add it to your PowerShell profile:
+
+```bash
+herdr shell-init powershell | clip.exe
+```
+
+Then run `notepad $PROFILE` in PowerShell and paste it in. Start a fresh PowerShell in a Herdr pane afterwards.
+
+With the snippet in place, Herdr follows PowerShell's location and translates it back to a Linux path: `\\wsl.localhost\<distro>\...` becomes the matching path in this distro, and drive paths such as `C:\Users\you` become `/mnt/c/Users/you` (or your `[automount] root` from `/etc/wsl.conf`). Locations with no Linux equivalent — another distro, a network share, or a non-filesystem provider such as `HKLM:\` — are ignored, and the pane keeps its previous directory.
+
+Splitting a pane that is sitting in `powershell.exe`, `pwsh.exe`, or `cmd.exe` opens the new pane in that same Windows shell rather than your configured Linux shell. The directory still follows `new_cwd`.
+
+The snippet only activates inside Herdr panes, where `HERDR_ENV=1` is forwarded across the interop boundary through `WSLENV`. Remove that condition from the snippet if you want every PowerShell session to report its location.
+
+## Worktrees
+
+Set the root directory Herdr uses for managed Git worktree checkouts:
+
+```toml
+[worktrees]
+directory = ".herdr/worktrees"
+verify = ["just", "check"]
+auto_land = false
+```
+
+The default is relative to the source repository: Herdr creates checkouts under `<repo>/.herdr/worktrees/<branch-slug>` and adds that relative directory to the repo's `.git/info/exclude` so the parent checkout stays clean. An absolute or `~/` value keeps the previous global layout, `<directory>/<repo>/<branch-slug>`. For sibling-style checkouts outside the repo, set this to a directory such as `~/Projects/herdr-worktrees`.
+
+`verify` is an optional program-and-arguments array. The land action runs it in the agent worktree after rebasing and before the parent checkout advances. An empty array skips verification. `auto_land` queues the same landing whenever an agent in a linked worktree becomes idle; it defaults to `false`, so landing stays explicit until you have seen the verification command work for that repository.
+
+Worktree actions are available from agent-table rows. `New worktree` creates a branch and checkout and opens it as a new Herdr space. `Open worktree...` lists existing Git worktree checkouts for that repository. Composer-launched editing agents use managed worktrees when the Worktree box between Directory and Agent is checked and their selected directory is a repository, and stay in that checkout when it is already a linked worktree. A worktree start stays hidden and opens in peek over the current layout instead of opening a space of its own. Escape or EXIT leaves the peek. The hidden row still opens the agent menu, including Land and `Delete agent + worktree`. Drag the row, or the peeked pane name, onto the layout behind it to dock. Clear the box to start in the selected directory; that agent is cut in beside the pane that had focus.
+
+The land item on a linked worktree row is named for the branch currently checked out in the parent of that agent's folder, such as `Land on main`. Choosing it prompts that agent with `Land this clean branch by running \`herdr agent worktree land\``. The item stays visible but is grayed out when the worktree already shares that parent commit and has nothing left to land, or when the agent is not in a linked worktree directory. `herdr agent worktree land` rebases onto the parent branch, runs `verify`, and fast-forwards the parent checkout. A parent checkout's row still says `Delete agent`, which ends the agent and leaves the directory alone. `Delete agent + worktree` stays at the bottom of the menu on every agent row and is grayed out unless that agent's directory is a linked worktree. Choosing it removes that agent's checkout, even when the space holding the row has no saved worktree membership. The `!` next to a directory means that checkout has uncommitted files; a dirty parent checkout blocks the fast-forward. A conflict stays in the agent worktree. Herdr serializes CLI landings for one repository so agents cannot race to move the same parent branch.
+
+Deleting an agent worktree is explicit. Use `Delete agent + worktree` on its agent-table row. When the checkout is already landed, the confirmation is routine and does not tell you to land first. Uncommitted files or a latest commit that is not on the parent checkout get a warning that the worktree has changes that are not landed. Herdr still refuses the first deletion in that case, then shows the destructive confirmation. Confirming ends the worktree's agents and removes both the checkout and its local branch; closing a space still removes neither.
+
+## Remote attach
+
+Remote attach manages its SSH bridge with a temporary keepalive fallback by default.
+
+```toml
+[remote]
+manage_ssh_config = true
+```
+
+When enabled, `herdr --remote` writes a private temporary SSH config that includes your `~/.ssh/config` and `/etc/ssh/ssh_config` first, then adds fallback `ServerAliveInterval` and `ServerAliveCountMax` values. Your own SSH keepalive settings win. Set `manage_ssh_config = false` to run the bridge through plain `ssh` without Herdr's generated config.
+
+## Keybindings
+
+Herdr has a prefix mode similar to tmux. The default prefix is `ctrl+b`. Keybinding strings are explicit: `prefix+n` means press the configured prefix and then `n`; `ctrl+alt+n` is a direct terminal-mode shortcut.
+
+A small keybinding override looks like this:
+
+```toml
+[keys]
+prefix = "ctrl+b"
+goto = "prefix+g"
+new_tab = "prefix+c"
+next_tab = "prefix+n"
+previous_tab = "prefix+p"
+focus_pane_left = "prefix+h"
+navigate_workspace_down = "j"
+navigate_pane_down = "ctrl+j"
+split_horizontal = "prefix+minus"
+```
+
+The default keymap is prefix-first and avoids direct shortcuts that can steal input from shells, editors, tmux, or terminal apps. Common defaults include:
+
+```toml
+[keys]
+detach = "prefix+q"
+workspace_picker = "prefix+w"
+goto = "prefix+g"
+composer = "prefix+/"
+commander = "f2"
+new_workspace = "prefix+shift+n"
+new_worktree = "prefix+shift+g"
+rename_workspace = "prefix+shift+w"
+close_workspace = "prefix+shift+d"
+navigate_workspace_up = "up"
+navigate_workspace_down = "down"
+navigate_pane_left = "h"
+navigate_pane_down = "j"
+navigate_pane_up = "k"
+navigate_pane_right = "l"
+new_tab = "prefix+c"
+previous_tab = "prefix+p"
+next_tab = "prefix+n"
+switch_tab = "prefix+1..9"
+rename_tab = "prefix+shift+t"
+close_tab = "prefix+shift+x"
+copy_mode = "prefix+["
+focus_pane_left = "ctrl+left"
+focus_pane_down = "ctrl+down"
+focus_pane_up = "ctrl+up"
+focus_pane_right = "ctrl+right"
+cycle_pane_next = "prefix+tab"
+cycle_pane_previous = "prefix+shift+tab"
+last_pane = ""
+split_vertical = "prefix+v"
+split_horizontal = "prefix+minus"
+close_pane = "prefix+x"
+zoom = "prefix+z"
+resize_mode = "prefix+r"
+toggle_sidebar = "prefix+b"
+```
+
+Optional actions are unset by default. Bind them with `prefix+` for prefix-mode behavior, or with an explicit modified chord when you intentionally want a direct shortcut:
+
+```toml
+[keys]
+previous_workspace = "prefix+shift+left"
+next_workspace = "prefix+shift+right"
+last_pane = "prefix+tab"
+open_worktree = "prefix+shift+o"
+remove_worktree = "prefix+alt+d"
+next_tab = ["prefix+n", "ctrl+alt+]"]
+```
+
+`last_pane` switches back to the last focused pane across workspaces and tabs. It is unset by default because the tmux-style pane binding `prefix+l` is already used for pane-right focus.
+
+Key strings accept plain keys, modifier combinations such as `ctrl+a`, `shift+n`, `alt+1`, `cmd+k`, and special keys such as `enter`, `tab`, `esc`, `left`, `right`, `up`, and `down`. Named punctuation such as `minus`, `comma`, `ampersand`, `plus`, and `backtick` is also accepted. A modifier key on its own can be named too: `right_alt`, `left_alt`, `right_ctrl`, `left_ctrl`, `right_shift`, `left_shift`, `right_super`, and `left_super`. Most terminals never report a modifier key pressed alone, so such a binding only fires in a terminal that sends the tap as its own key, as the kitty keyboard protocol numbers it (`ESC [ 57449 u` for Right Alt). Plain direct printable keys such as `n` are unsafe because they intercept typing; use `prefix+n` unless you intentionally want a direct binding. The `navigate_workspace_*` and `navigate_pane_*` fields are navigate-mode-only and may use plain keys such as `j` or `k`; they must not use `prefix+`, `esc`, `enter`, `tab`, `shift+tab`, `left`, `right`, or unmodified `1` through `9`. Left and right arrows are permanent aliases for pane-left and pane-right navigation. These navigate-mode shortcuts are independent from general action bindings such as `focus_pane_down = "prefix+j"`; when both use the same key, the navigate-mode shortcut wins while navigate mode is open. Alt, Cmd/Super, and punctuation with modifiers depend on your terminal and tmux settings.
+
+`commander` opens the Commander, a box at the bottom of the frame that turns a typed line into a herdr action or a message for a pane. It is the one direct shortcut on by default, and it is a function key because a terminal never receives the keyboard's Fn key itself. Settings has a `commander` tab that rebinds it: press `Enter`, then the new key, and it is written to `config.toml`.
+
+### Commander and Jev
+
+```toml
+[commander]
+jev_api_key = "your TypeSafe API key"
+jev_model = "jev-latest"
+planner_model = "claude-opus-5-5"
+```
+
+Without a key, the Commander reads a line by fixed phrases and names. With a key, it asks Jev, TypeSafe's model, what the line means. `TYPESAFE_API_KEY` in the environment is used when `jev_api_key` is unset. Settings → commander has a `jev key` row: press `Enter`, paste or type the key, and press `Enter` again to write it to `config.toml`. Saving it empty removes it.
+
+Jev chooses among everything herdr and its CLI can do: showing a space, tab, or pane; sending a pane a message, typed text, or a key such as `ctrl+c`; splitting, zooming, and resizing; opening a tab or space with a name; starting an agent such as Claude Code or Codex in a space, on a task; closing or renaming a space, tab, or pane; making, removing, or landing a worktree; folding away or showing the sidebar, its spaces section, a space's agents, a worktree group, the minimaps, or the agent table, the same parts `herdr view` changes; and herdr's own panels. The first request asks which kind of thing the line wants and which space, tab, and pane it names. The second asks which action within each kind that is still likely, and which words of the line are the message, name, task, or branch. Those words are cut from the line as typed, so a message arrives exactly as written. A reading that is sure and cannot lose work runs at once. Anything else, including every close, worktree removal, and land, is said under the field and waits for a second `Enter`. When Jev cannot be reached, the fixed reading is offered in its place.
+
+Every command that changes something on screen sends a star from the box to what it acts on, with or without a key, and the command happens when the star lands there. A message, typed text, or a key flies to that pane's cursor, where what is typed goes, or to the middle of the pane when the cursor is outside it. A switch flies to the space's card in the sidebar or the tab's label in the tab bar, and next or previous flies to the one it goes to. A rename or close flies to what it names. A split, zoom, resize, focus move, or started agent flies to the focused pane's name. A new tab flies to the tab bar's `+`, and a new space to the sidebar's `+ new`. A worktree command flies to its space's card. A place that is not on screen is aimed at the nearest place that is: an agent or pane in another tab or space at its name in the sidebar list or the agent table, then at its tab's label, and a tab in another space at that space's card. So focusing an agent elsewhere reaches its name before anything switches. The star leaves a thin streak that fades and only tints the text it crosses; nothing bursts where it lands. Opening and closing herdr's own panels sends no star and happens at once.
+
+With a key, one line can hold several commands: `switch to the fifth space and add a Claude Code agent, then prompt it to audit the last five diffs from this week, and tell the Grok agent to check the status of the PR`. Jev first finds where one command ends and the next begins. An `and` inside a message stays part of that message. A headless Claude Code then works out which commands must wait for which, using the model in `planner_model`, which is `claude-opus-5-5` by default. It runs with no tools, no hooks and no saved session. The first command starts while it thinks. Every command whose waits are over then runs, so commands that wait for nothing run at the same time. In that example the Grok message goes at once, the agent is added once the switch is done, and the audit prompt waits for that agent. Each command is read against what is on screen by then and what the commands it waits for did, so `it` means the agent just started. A command that waits for another waits until that one's message has landed and any agent it started is at its prompt, for up to 30 seconds. If that agent is stuck on a question of its own, such as whether to trust its folder, the rest stops and a toast names what was not run. In a line of several commands, a message does not switch the screen to its pane, so it cannot move the screen out from under a command running alongside it. A command that needs a second `Enter` waits for it without holding up the commands that do not depend on it. `Esc` or an edit abandons the commands not yet run; the ones already run stay done. When `claude` is not installed or the planner fails, or `planner_model = ""`, the commands run in the order written, one at a time.
+
+If you have old custom keybindings and want the new defaults, run `herdr config reset-keys`. Herdr backs up `config.toml`, removes `[keys]` and `[[keys.command]]`, and uses built-in v2 defaults after restart or `herdr server reload-config`.
+
+## Indexed jumps
+
+Indexed keybindings use `1..9` in normal keybinding fields:
+
+```toml
+[keys]
+switch_tab = "prefix+1..9"
+switch_workspace = "prefix+shift+1..9"
+focus_agent = "prefix+alt+1..9"
+```
+
+The legacy `[keys.indexed]` table is still parsed for compatibility, but new configs should prefer the explicit action fields.
+
+## Custom command keybindings
+
+Custom commands use the same keybinding syntax.
+
+```toml
+[[keys.command]]
+key = "prefix+alt+g"
+type = "pane"
+command = "lazygit"
+description = "run lazygit"
+```
+
+`type = "pane"` opens a temporary pane and closes it when the command exits.
+
+`type = "shell"` runs detached in the background.
+
+An optional `description` can be provided. When specified, this description is displayed in the keybind help panel (opened with `prefix+?`) in place of the default `'custom command'` label.
+
+Custom commands receive `HERDR_SOCKET_PATH`, `HERDR_BIN_PATH`, `HERDR_ACTIVE_WORKSPACE_ID`, `HERDR_ACTIVE_TAB_ID`, `HERDR_ACTIVE_PANE_ID`, and `HERDR_ACTIVE_PANE_CWD` when those values are available. Shell commands run from the focused pane's working directory when Herdr can detect it.
+
+## Theme
+
+Choose a built-in theme:
+
+```toml
+[theme]
+name = "catppuccin"
+```
+
+Built-in themes:
+
+`catppuccin`, `catppuccin-latte`, `terminal`, `tokyo-night`, `tokyo-night-day`, `dracula`, `synthwave`, `nord`, `gruvbox`, `gruvbox-light`, `one-dark`, `one-light`, `solarized`, `solarized-light`, `kanagawa`, `kanagawa-lotus`, `rose-pine`, `rose-pine-dawn`, `vesper`.
+
+Use `terminal` when you want Herdr UI colors to follow your host terminal's ANSI palette.
+
+You can override individual colors:
+
+```toml
+[theme.custom]
+panel_bg = "reset"
+accent = "#a6e3a1"
+green = "#a6e3a1"
+blue = "#89b4fa"
+red = "#f38ba8"
+yellow = "#f9e2af"
+```
+
+Color values accept hex, named colors, `rgb(r,g,b)`, or reset aliases like `reset`, `default`, `none`, and `transparent`.
+
+## UI and sidebar
+
+The sidebar is the main Herdr dashboard. It shows workspaces, tabs, panes, and agent state.
+
+Common options:
+
+```toml
+[ui]
+sidebar_width = 32
+sidebar_min_width = 18
+sidebar_max_width = 36
+mobile_width_threshold = 64
+mouse_capture = true
+right_click_passthrough_modifier = ""
+redraw_on_focus_gained = true
+hide_cursor_when_unfocused = true
+mouse_scroll_lines = 3
+confirm_close = true
+prompt_new_tab_name = true
+show_agent_labels_on_pane_borders = false
+agent_panel_scope = "all"
+accent = "cyan"
+notify_active_tab = false
+refresh_summary_with_grok = false
+hide_attached_agents = false
+refresh_summary_prompt = "In 5-8 words, name the most recent thing the user asked this AI to do. Reply with only that sentence."
+```
+
+`sidebar_min_width` and `sidebar_max_width` control the expanded sidebar's resize bounds in columns. The defaults are 18 and 36.
+
+`mobile_width_threshold` controls the terminal width at or below which Herdr uses the mobile single-column layout. The default is 64 columns; increase it for foldables, tablets, or wide phone terminals.
+
+`agent_panel_scope` can be `all` or `current`. Use `current` if you only want the agent panel to show agents in the active workspace.
+
+`confirm_close` controls whether closing a workspace asks for confirmation. `prompt_new_tab_name` controls whether new tabs ask for a label first.
+
+Set `mouse_capture = false` if you want your terminal to handle normal clicks, such as command-clicking URLs. With mouse capture enabled, Ctrl-click opens pane links when your terminal sends that modified click to Herdr; use Shift-Ctrl-click on Linux or Shift-Cmd-click on macOS for the terminal-native bypass path.
+
+Set `right_click_passthrough_modifier = "ctrl"` if you want Ctrl-right-click, hold, and drag gestures inside mouse-reporting pane apps to reach the app instead of opening Herdr's pane menu. The default is empty, which disables this passthrough. Supported modifiers are `ctrl`, `alt`, `cmd`, `super`, `meta`, and `hyper`; `shift` is rejected because many terminals reserve Shift+mouse for their own mouse bypass.
+
+Set `redraw_on_focus_gained = false` to avoid the visible full-screen refresh when switching back to Herdr. The default is `true` because a full redraw recovers from rare stale or dirty host terminal surfaces.
+
+When your terminal reports focus (xterm focus reporting, mode 1004), Herdr mutes its focus marks while the terminal window itself is unfocused: the focused pane's border and title, the outline around the current space, and the band under the agent you are typing to. A Herdr window on another screen then never looks like it is receiving your keystrokes. The muted tone is derived from your theme, so it stays readable on light and dark palettes alike. Terminals that never report focus keep the normal focused chrome.
+
+`hide_cursor_when_unfocused` extends that to the cursor: the focused pane's cursor block disappears while the window is unfocused. The default is `true`. Set it to `false` to keep the cursor and rely on your terminal's own unfocused cursor style.
+
+Set `mouse_scroll_lines` to change how many pane scrollback lines each mouse wheel notch scrolls. The default is 3. Pane apps that request mouse reporting still receive wheel events directly.
+
+Set `show_agent_labels_on_pane_borders = true` if you want detected agent labels in split pane borders when no manual pane label is set.
+
+Each pane's top edge can write more than the agent name. These default to the status mark and the name:
+
+```toml
+[ui.pane_header]
+status = true
+agent_name = true
+hostname = false
+working_directory = false
+parent_directory = false
+git_branch = false
+git_status = false
+```
+
+`status` draws the agent's status mark before everything else, the same mark the agent table shows: a spinner while it works, a diamond while it waits on an answer, and a dot once it finishes, which a click turns into a check and back. A pane with no agent has no mark. `working_directory` is the last folder of the pane's cwd. `parent_directory` is the folder above it. Both together write `parent/current`, the same pair the agent table's Directory column uses. `git_branch` and `git_status` follow in parentheses when the pane is in a repository (`main !`). `hostname` writes the name of the machine the pane is on next to the pane name (`Olivia@myhost`), or alone if `agent_name` is off. That is the local machine's hostname, except while `ssh` is the program running in the pane: then it is the machine ssh connected to, read from its command line, so `ssh aaron@king` shows `Olivia@king`. A Tailscale name keeps only its machine part, so `tailscale ssh king` also shows `king` rather than `king.<tailnet>.ts.net`. Any other destination shows as typed, including an ssh config alias. The title returns to the local hostname when ssh exits. Settings → pane labels toggles the same keys.
+
+`refresh_summary_with_grok` controls `Refresh Summary` on an agent row. Off (the default), Herdr reads the latest typed prompt from that agent's session log. On, it starts a headless `grok -p` session at `--effort none` that names the most recent user request. The column says `refreshing summary` until that session returns. For a Grok pane it forks that session so the live chat is not written. For other harnesses it passes the latest typed requests as prompt context. If Grok is missing or the one-shot fails, the command falls back to the session-log prompt. Settings → experiments toggles the same key and has a `prompt` field next to it for the text sent to Grok. `refresh_summary_prompt` is that text; empty uses the built-in 5–8 word ask.
+
+`hide_attached_agents` limits the agent table and the mobile agents list to agents that are not in any space: the ones set down out of every layout. Off (the default), both lists show every agent. Hidden agents keep their order; a drag or sort while they are hidden places them below the rows you arranged. The next and previous agent keys still cycle through them. Settings → experiments toggles the same key as `agent list: only agents not in a space`.
+
+## Notifications
+
+Herdr can show popup notifications when agents finish or need input.
+
+```toml
+[ui.toast]
+delivery = "off"
+```
+
+`delivery = "off"` disables popup notifications. This is the default.
+
+`delivery = "herdr"` shows a top-right toast inside the Herdr UI. Click the toast, or bind `keys.open_notification_target`, to focus the target workspace, tab, and pane.
+
+`delivery = "terminal"` asks the outer terminal to show a desktop notification. Herdr sends terminal notification escape sequences for Ghostty, iTerm2, Kitty, and WezTerm. This is useful over SSH because the local terminal owns the notification.
+
+`delivery = "system"` asks the local operating system directly. On macOS, Herdr uses `terminal-notifier` when available, then falls back to `/usr/bin/osascript`. `terminal-notifier` can activate the hosting terminal when you click the notification. On Linux, Herdr uses `notify-send` and requires `DISPLAY` or `WAYLAND_DISPLAY`.
+
+Popup notifications are for background attention. Herdr suppresses popups for the active tab.
+
+### Notify for the tab you are watching
+
+By default, Herdr stays quiet about the pane you are already looking at: when an agent in the active tab of a focused terminal finishes or asks for input, there is no sound, no popup, and no unseen marker in the sidebar.
+
+```toml
+[ui]
+notify_active_tab = true
+```
+
+Set `notify_active_tab = true` to get the same alerts for that pane as for background ones. This covers sounds, popups (whatever `[ui.toast] delivery` is set to), and the sidebar's unseen-agent highlight. In client/server setups, the server's config decides this.
+
+## Sound
+
+Sound notifications are enabled by default and are played by the local Herdr client.
+
+```toml
+[ui.sound]
+enabled = true
+```
+
+Herdr plays a done sound when an agent finishes and an attention sound when an agent needs input. Set `enabled = false` on shared machines or remote servers unless you explicitly want audio.
+
+On macOS, Herdr uses `afplay`. On Linux, Herdr tries mp3-capable players in order: `paplay`, `pw-play`, `ffplay`, `mpg123`, then `mpv`. If no player is available, sound playback is skipped and Herdr logs a warning.
+
+### Choosing the finished sound
+
+Six sounds ship with Herdr for the moment an agent finishes:
+
+| `done` | what it sounds like |
+| --- | --- |
+| `chime` | the original Herdr chime — the default |
+| `bell` | a struck bell, ringing out |
+| `arpeggio` | three rising notes landing on a chord |
+| `ping` | one short, high blip |
+| `blip` | two quick wooden taps |
+| `knock` | two low taps, easy to ignore |
+
+```toml
+[ui.sound]
+done = "bell"
+```
+
+The easiest way to choose is the sound section of the settings panel: moving through the list plays each sound, and the row you press `enter` on (or click) is saved to your config and used from then on. Saving from the panel also clears any `done_path` left in the config, so the sound you picked is the one you hear.
+
+Naming a sound with `done` beats the catch-all `path` for finished notifications, and leaves the needs-input sound alone. An explicit `done_path` still outranks both.
+
+### Custom sound files
+
+Custom sounds must be mp3 files. Relative paths are resolved from the config file's directory.
+
+```toml
+[ui.sound]
+path = "sounds/notification.mp3"
+done_path = "sounds/done.mp3"
+request_path = "sounds/request.mp3"
+```
+
+`path` sets one sound for all sound notifications. `done_path` and `request_path` override only the finished and needs-input sounds, and outrank both `path` and a `done` sound picked in settings.
+
+Per-agent sound overrides accept `default`, `on`, or `off`. Droid is muted by default.
+
+```toml
+[ui.sound.agents]
+droid = "off"
+claude = "on"
+```
+
+## Scrollback
+
+Set the scrollback buffer size for newly created panes:
+
+```toml
+[advanced]
+scrollback_limit_bytes = 10485760
+```
+
+Existing panes keep their current buffer until they are recreated.
+
+## Pane screen history
+
+By default, full session restart restores workspaces, tabs, panes, cwd, layout, and focus without saving pane contents.
+
+Pane screen history is off by default. Pane output can include secrets, tokens, prompts, and command output, so enable it only when you want Herdr to save recent pane contents across full server restarts:
+
+```toml
+[experimental]
+pane_history = true
+```
+
+You can also toggle it from Settings > Experiments > pane screen history.
+
+When enabled, Herdr stores saved pane history in `session-history.json` next to `session.json`.
+
+For how pane screen history differs from live persistence, snapshot restore, native agent session restore, and live handoff, see [Session state and restore](/docs/session-state/).
+
+## Nested launches
+
+Herdr normally protects you from launching Herdr inside Herdr.
+
+```toml
+[experimental]
+allow_nested = false
+```
+
+Only enable nested launches for testing.
+
+## Kitty graphics
+
+Kitty graphics support is experimental.
+
+```toml
+[experimental]
+kitty_graphics = false
+```
+
+Leave this off unless you are testing terminal image behavior.
+
+## Agent session restore
+
+Herdr can restart supported agent panes in their native conversation sessions after a Herdr server restart.
+
+```toml
+[session]
+resume_agents_on_restore = true
+```
+
+This is enabled by default. Herdr only resumes panes that reported a native session reference through an official Herdr integration. Supported resume targets are Claude Code, Codex, GitHub Copilot CLI, Droid, Pi, Hermes Agent, OpenCode, and Grok. Unsupported, invalid, duplicated, or stale session references restore as a normal shell in the saved pane directory. A set-down agent with no reported session reference restarts from its original launch command so it remains available in the agent table.
+
+Session references are stored in the local Herdr session snapshot. They are not shown in normal pane, agent, status, or event output.
+
+For how native agent session restore differs from pane screen history and live handoff, see [Session state and restore](/docs/session-state/).
+
+## IME cursor tracking
+
+When the focused pane hides its cursor and paints its own — common in AI-agent TUIs like Claude Code, pi, and codex — macOS native input methods stop tracking the candidate window position because the outer terminal stops reporting the cursor.
+
+Set `reveal_hidden_cursor_for_cjk_ime = true` to expose the focused pane's cursor anchor to the outer terminal regardless of the pane's `?25l` request:
+
+```toml
+[experimental]
+reveal_hidden_cursor_for_cjk_ime = false
+cjk_ime_agents = []
+cjk_ime_cursor_shape = "steady_block"
+```
+
+When enabled, the cursor stays visible at the focused pane's reported position. If the pane reports no cursor position, the anchor falls back to the pane's top-left so a stable IME hint is always available.
+
+`cjk_ime_agents` is an optional allow-list. When empty, the reveal applies to any focused pane. When non-empty, the reveal only applies if the focused pane's detected agent matches one of the listed names — useful to enable the reveal only for AI-agent TUIs that paint their own cursor while leaving plain shells untouched. Accepted names: `pi`, `claude`, `codex`, `gemini`, `cursor`, `agy`, `cline`, `opencode`, `copilot`, `kimi`, `kiro`, `droid`, `amp`, `grok`, `hermes`, `kilo`, `qodercli`, and `qoder`. Unknown names are ignored; if the list contains no valid names, the reveal does not apply.
+
+`cjk_ime_cursor_shape` controls the DECSCUSR shape rendered for the IME anchor. Accepted values: `block`, `steady_block` (default), `underline`, `steady_underline`, `bar`, `steady_bar`.
+
+Hot-reloads through the existing `[experimental]` block.
+
+The trade-off when enabled: an extra hardware cursor is visible in the outer terminal for apps that hide the cursor without painting a replacement (vim normal mode, etc.). Pair the reveal with `cjk_ime_agents` to scope it to specific TUIs.
+
+## Prefix input source switching
+
+On macOS, prefix-mode commands can be hard to use while a non-ASCII input source is active because prefix commands are still interpreted through the host input source.
+
+Set `switch_ascii_input_source_in_prefix = true` to switch the host input source to the system ASCII-capable input source while prefix mode is active:
+
+```toml
+[experimental]
+switch_ascii_input_source_in_prefix = false
+```
+
+When enabled, Herdr switches input sources only after prefix mode is entered, then restores the previous input source when prefix mode exits. The setting is macOS-only and is a no-op on other platforms or when the system input-source switch fails.
+
+You can also toggle it from Settings > Experiments > switch to ascii input source in prefix (macOS).
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `HERDR_CONFIG_PATH` | Override the config file path. |
+| `HERDR_SESSION` | Select a named session for CLI commands. |
+| `HERDR_SOCKET_PATH` | Low-level socket path override. |
+| `HERDR_LOG` | Set log filtering, for example `HERDR_LOG=herdr=debug`. |
+| `HERDR_DISABLE_SOUND` | Disable sound playback even when `[ui.sound] enabled = true`. |
+
+## Logs
+
+Logs are useful when diagnosing startup warnings, integration state, or socket API behavior.
+
+Common log files:
+
+```text
+~/.config/herdr/herdr.log
+~/.config/herdr/herdr-client.log
+~/.config/herdr/herdr-server.log
+```
+
+Logs rotate automatically. Include the current log and rotated siblings when reporting issues.

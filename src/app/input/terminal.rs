@@ -1,0 +1,1625 @@
+use bytes::Bytes;
+use crossterm::event::KeyCode;
+use tracing::{debug, warn};
+
+use crate::{
+    app::{App, Mode},
+    input::TerminalKey,
+};
+
+struct PreparedPaneInput {
+    ws_idx: usize,
+    pane_id: crate::layout::PaneId,
+    bytes: Bytes,
+}
+
+fn is_modifier_only_key(code: &KeyCode) -> bool {
+    matches!(code, KeyCode::Modifier(_))
+}
+
+fn is_ctrl_q(key: TerminalKey) -> bool {
+    key.code == KeyCode::Char('q') && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+}
+
+impl App {
+    pub(crate) fn handle_terminal_key_headless(&mut self, key: TerminalKey) {
+        if super::composer::handle_player_link_key(&mut self.state, key) {
+            return;
+        }
+        if self.state.recent_files.keyboard_focus && self.handle_recent_files_key(key) {
+            return;
+        }
+        if self.state.tasks_ui.keyboard_focus && self.handle_tasks_key(key) {
+            return;
+        }
+        let Some(input) = self.prepare_terminal_key_forward(key) else {
+            return;
+        };
+        if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
+            if runtime.try_send_bytes(input.bytes).is_ok() {
+                if matches!(key.code, KeyCode::Char(ch) if !ch.is_whitespace())
+                    && !key.modifiers.intersects(
+                        crossterm::event::KeyModifiers::CONTROL
+                            | crossterm::event::KeyModifiers::ALT
+                            | crossterm::event::KeyModifiers::SUPER,
+                    )
+                {
+                    self.suppress_pending_orientation(input.pane_id);
+                }
+                if key.code == KeyCode::Enter {
+                    self.clear_pending_notification_origin(input.pane_id);
+                }
+            }
+        }
+    }
+
+    fn prepare_terminal_key_forward(&mut self, key: TerminalKey) -> Option<PreparedPaneInput> {
+        self.state.clear_selection();
+        self.selection_autoscroll_deadline = None;
+        self.state.update_dismissed = true;
+
+        let key_event = key.as_key_event();
+
+        // Peek is an overlay. Escape dismisses it the same way EXIT
+        // already do, instead of going through to the agent underneath.
+        if self.state.agent_peek.is_some()
+            && key_event.code == KeyCode::Esc
+            && key_event.modifiers.is_empty()
+        {
+            if key_event.kind != crossterm::event::KeyEventKind::Release {
+                self.state.clear_agent_peek();
+            }
+            return None;
+        }
+
+        if is_ctrl_q(key) {
+            if key_event.kind == crossterm::event::KeyEventKind::Release {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            if self.state.confirm_detach_if_armed(now) {
+                super::modal::request_detach(&mut self.state);
+                return None;
+            }
+            self.state.arm_detach_confirm(now);
+        } else if let Some(action) = super::terminal_direct_navigation_action(&self.state, key) {
+            if action == super::navigate::NavigateAction::Detach
+                && key_event.kind == crossterm::event::KeyEventKind::Release
+            {
+                return None;
+            }
+            if action == super::navigate::NavigateAction::Detach {
+                let now = std::time::Instant::now();
+                if self.state.confirm_detach_if_armed(now) {
+                    super::modal::request_detach(&mut self.state);
+                    return None;
+                }
+                self.state.arm_detach_confirm(now);
+                return None;
+            } else {
+                self.state.clear_detach_confirm();
+            }
+            debug!(
+                code = ?key_event.code,
+                modifiers = ?key_event.modifiers,
+                kind = ?key_event.kind,
+                action = ?action,
+                "intercepted terminal direct keybinding before forwarding to pane"
+            );
+            if action == super::navigate::NavigateAction::EditScrollback {
+                self.launch_focused_scrollback_editor();
+            } else {
+                super::navigate::execute_navigate_action_in_context(
+                    &mut self.state,
+                    &mut self.terminal_runtimes,
+                    action,
+                    super::navigate::ActionContext::Direct,
+                );
+            }
+            return None;
+        }
+        if !is_ctrl_q(key) {
+            self.state.clear_detach_confirm();
+        }
+
+        if let Some(binding) = super::navigate::command_for_key(
+            &self.state,
+            key,
+            super::navigate::BindingDispatch::Direct,
+        ) {
+            debug!(
+                code = ?key_event.code,
+                modifiers = ?key_event.modifiers,
+                kind = ?key_event.kind,
+                command = %binding.label,
+                "intercepted terminal direct custom command before forwarding to pane"
+            );
+            self.launch_custom_command(binding, super::navigate::ActionContext::Direct);
+            return None;
+        }
+
+        if self.state.is_prefix_key(key) {
+            self.state.mode = Mode::Prefix;
+            return None;
+        }
+
+        if is_modifier_only_key(&key_event.code) {
+            debug!(
+                code = ?key_event.code,
+                modifiers = ?key_event.modifiers,
+                kind = ?key_event.kind,
+                "dropping modifier-only terminal key event instead of forwarding it to pane"
+            );
+            return None;
+        }
+
+        let (ws_idx, pane_id, rt) = self.state.terminal_input_target(&self.terminal_runtimes)?;
+
+        // Intercept plain PageUp/PageDown presses for pane scrollback when the
+        // focused pane doesn't handle its own scrolling (e.g., a plain shell
+        // with mouse off). Modified page keys are pane shortcuts, and release
+        // events should not produce a second host-scroll action.
+        // Only intercept when we know the pane state; if input_state is unknown,
+        // fail-open and forward the key to the pane.
+        if matches!(key_event.code, KeyCode::PageUp | KeyCode::PageDown)
+            && key_event.modifiers.is_empty()
+        {
+            if let Some(input_state) = rt.input_state() {
+                if !input_state.alternate_screen && !input_state.mouse_reporting_enabled() {
+                    if key_event.kind == crossterm::event::KeyEventKind::Release {
+                        return None;
+                    }
+                    if matches!(
+                        key_event.kind,
+                        crossterm::event::KeyEventKind::Press
+                            | crossterm::event::KeyEventKind::Repeat
+                    ) {
+                        let lines = self
+                            .state
+                            .pane_info_by_id(pane_id)
+                            .map(|info| info.inner_rect.height as usize)
+                            .unwrap_or(10)
+                            .max(1);
+                        if key_event.code == KeyCode::PageUp {
+                            self.state
+                                .scroll_pane_up(&self.terminal_runtimes, pane_id, lines);
+                        } else {
+                            self.state
+                                .scroll_pane_down(&self.terminal_runtimes, pane_id, lines);
+                        }
+                        debug!(
+                            code = ?key_event.code,
+                            lines,
+                            "intercepted page key for pane scrollback"
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+
+        rt.scroll_reset();
+        let protocol = rt.keyboard_protocol();
+        let bytes = rt.encode_terminal_key(key);
+
+        if matches!(key_event.code, KeyCode::Esc)
+            || key_event
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::ALT)
+        {
+            debug!(
+                code = ?key_event.code,
+                modifiers = ?key_event.modifiers,
+                kind = ?key_event.kind,
+                protocol = ?protocol,
+                encoded = ?bytes,
+                "forwarding potentially-ambiguous terminal key to pane"
+            );
+        }
+
+        if bytes.is_empty() {
+            if key.kind != crossterm::event::KeyEventKind::Release
+                && !matches!(
+                    key.code,
+                    KeyCode::CapsLock
+                        | KeyCode::ScrollLock
+                        | KeyCode::NumLock
+                        | KeyCode::PrintScreen
+                        | KeyCode::Pause
+                        | KeyCode::Menu
+                        | KeyCode::KeypadBegin
+                        | KeyCode::Media(_)
+                        | KeyCode::Modifier(_)
+                )
+            {
+                warn!(code = ?key_event.code, mods = ?key_event.modifiers, state = ?key_event.state, "key produced empty encoding");
+            }
+            return None;
+        }
+
+        Some(PreparedPaneInput {
+            ws_idx,
+            pane_id,
+            bytes: Bytes::from(bytes),
+        })
+    }
+
+    pub(super) async fn handle_terminal_key(&mut self, key: TerminalKey) {
+        if self.try_bridge_clipboard_image_from_key(key).await {
+            return;
+        }
+
+        let Some(input) = self.prepare_terminal_key_forward(key) else {
+            return;
+        };
+        if let Some(runtime) = self.lookup_runtime_sender(input.ws_idx, input.pane_id) {
+            if runtime.send_bytes(input.bytes).await.is_ok() {
+                if matches!(key.code, KeyCode::Char(ch) if !ch.is_whitespace())
+                    && !key.modifiers.intersects(
+                        crossterm::event::KeyModifiers::CONTROL
+                            | crossterm::event::KeyModifiers::ALT
+                            | crossterm::event::KeyModifiers::SUPER,
+                    )
+                {
+                    self.suppress_pending_orientation(input.pane_id);
+                }
+                if key.code == KeyCode::Enter {
+                    self.clear_pending_notification_origin(input.pane_id);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    use super::super::{
+        app_for_mouse_test, mouse, numbered_lines_bytes, unique_temp_path, wait_for_file,
+    };
+    use super::*;
+    use crate::{config::Config, events::AppEvent, workspace::Workspace};
+
+    fn recent_files_client_app() -> (App, tokio::sync::mpsc::Receiver<Bytes>) {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane = ws.tabs[0].root_pane;
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        ws.insert_test_runtime(pane, runtime);
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.layout = crate::app::state::ViewLayout::Desktop;
+        app.state.view.tasks_rect = Rect::new(0, 0, 64, 16);
+        app.state.tasks_collapsed = false;
+        app.state.recent_files = crate::recent_files::RecentFilesSnapshot {
+            files: (0..3)
+                .map(|index| crate::recent_files::RecentFile {
+                    // A missing path exercises open_recent_file's validation
+                    // without launching a real desktop application.
+                    path: std::env::temp_dir()
+                        .join("herdr-client-missing-recent-file")
+                        .join(index.to_string()),
+                    modified: std::time::SystemTime::now(),
+                    agent: "codex".into(),
+                })
+                .collect(),
+            keyboard_focus: true,
+            selected: Some(0),
+            ..Default::default()
+        };
+        assert!(crate::ui::recent_file_viewport(&app.state).is_some());
+        (app, rx)
+    }
+
+    #[tokio::test]
+    async fn recent_files_client_arrows_move_selection_without_shell_input() {
+        let (mut app, mut rx) = recent_files_client_app();
+        app.route_client_input(b"\x1b[B".to_vec());
+        assert_eq!(app.state.recent_files.selected, Some(1));
+        app.route_client_input(b"\x1b[A".to_vec());
+        assert_eq!(app.state.recent_files.selected, Some(0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_files_client_enter_calls_open_path_without_shell_input() {
+        let (mut app, mut rx) = recent_files_client_app();
+        app.route_client_input(b"\r".to_vec());
+        assert_eq!(
+            app.state.recent_files.open_error.as_deref(),
+            Some("File is no longer available")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_files_client_escape_clears_focus_without_shell_input() {
+        let (mut app, mut rx) = recent_files_client_app();
+        app.route_client_input(b"\x1b".to_vec());
+        assert!(!app.state.recent_files.keyboard_focus);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_files_client_printable_key_clears_focus_and_reaches_shell() {
+        let (mut app, mut rx) = recent_files_client_app();
+        app.route_client_input(b"x".to_vec());
+        assert!(!app.state.recent_files.keyboard_focus);
+        assert_eq!(rx.try_recv().unwrap().as_ref(), b"x");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_files_client_unfocused_arrows_reach_shell_unchanged() {
+        let (mut app, mut rx) = recent_files_client_app();
+        app.state.recent_files.keyboard_focus = false;
+        app.route_client_input(b"\x1b[B\x1b[A".to_vec());
+        assert_eq!(rx.try_recv().unwrap().as_ref(), b"\x1b[B");
+        assert_eq!(rx.try_recv().unwrap().as_ref(), b"\x1b[A");
+        assert_eq!(app.state.recent_files.selected, Some(0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_files_client_repeat_moves_once_and_release_does_not_fire() {
+        let (mut app, mut rx) = recent_files_client_app();
+        // Kitty Down press, repeat, release: one step per press/repeat,
+        // no third step or shell bytes from the release.
+        app.route_client_input(b"\x1b[57420;1:1u".to_vec());
+        assert_eq!(app.state.recent_files.selected, Some(1));
+        app.route_client_input(b"\x1b[57420;1:2u".to_vec());
+        assert_eq!(app.state.recent_files.selected, Some(2));
+        app.route_client_input(b"\x1b[57420;1:3u".to_vec());
+        assert_eq!(app.state.recent_files.selected, Some(2));
+        // A release must not invoke the opener or dismiss focus either.
+        app.route_client_input(b"\x1b[13;1:3u\x1b[27;1:3u".to_vec());
+        assert!(app.state.recent_files.open_error.is_none());
+        assert!(app.state.recent_files.keyboard_focus);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_files_two_client_layouts_preserve_typing_clients_focus() {
+        for narrow_width in [40, 90] {
+            let (mut app, mut rx) = recent_files_client_app();
+            app.state.tasks.configured = true;
+            app.state.sidebar_width = 60;
+            app.state.sidebar_max_width = 64;
+            app.state.mobile_width_threshold = 60;
+            let runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+            // Same order as the server: background narrow client, foreground
+            // desktop client, both computing geometry on the same AppState.
+            crate::ui::compute_view_without_resizing_panes(
+                &mut app.state,
+                &runtimes,
+                Rect::new(0, 0, narrow_width, 24),
+            );
+            assert!(crate::ui::recent_file_viewport(&app.state).is_none());
+            crate::ui::compute_view_without_resizing_panes(
+                &mut app.state,
+                &runtimes,
+                Rect::new(0, 0, 240, 48),
+            );
+            assert!(crate::ui::recent_file_viewport(&app.state).is_some());
+            assert!(app.state.recent_files.keyboard_focus);
+            assert_eq!(app.state.recent_files.selected, Some(0));
+            app.route_client_input(b"\x1b[B".to_vec());
+            assert_eq!(app.state.recent_files.selected, Some(1));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_files_hidden_panel_forwards_first_client_key() {
+        for hidden in 0..3 {
+            for bytes in [b"l".as_slice(), b"\r", b"\x1b[A"] {
+                let (mut app, mut rx) = recent_files_client_app();
+                match hidden {
+                    0 => app.state.tasks_collapsed = true,
+                    1 => app.state.view.tasks_rect.width = 1,
+                    _ => app.state.view.tasks_rect.height = 1,
+                }
+                assert!(crate::ui::recent_file_viewport(&app.state).is_none());
+                app.route_client_input(bytes.to_vec());
+                assert_eq!(
+                    rx.try_recv().unwrap().as_ref(),
+                    bytes,
+                    "hidden case {hidden}"
+                );
+                assert!(!app.state.recent_files.keyboard_focus);
+                assert_eq!(app.state.recent_files.selected, None);
+                assert!(app.state.recent_files.open_error.is_none());
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_files_release_through_key_handler_does_not_open_or_move() {
+        let (mut app, mut rx) = recent_files_client_app();
+        for code in [KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+            app.handle_key(
+                TerminalKey::new(code, KeyModifiers::NONE).with_kind(KeyEventKind::Release),
+            )
+            .await;
+            assert_eq!(app.state.recent_files.selected, Some(0));
+            assert!(app.state.recent_files.open_error.is_none());
+            assert!(app.state.recent_files.keyboard_focus);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn app_with_screen_bytes(bytes: &[u8]) -> (App, crate::layout::PaneInfo) {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.insert_test_runtime(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                bytes,
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+        (app, info)
+    }
+
+    fn double_click(app: &mut App, col: u16, row: u16) {
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+    }
+
+    fn modified_mouse(
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers,
+        }
+    }
+
+    fn clipboard_write_content(app: &mut App) -> Vec<u8> {
+        match app.event_rx.try_recv().expect("clipboard write event") {
+            AppEvent::ClipboardWrite { content } => content,
+            event => panic!("unexpected event: {event:?}"),
+        }
+    }
+
+    fn assert_visible_selection(app: &App) {
+        assert!(app
+            .state
+            .selection
+            .as_ref()
+            .is_some_and(crate::selection::Selection::is_visible));
+    }
+
+    #[tokio::test]
+    async fn dragging_selection_above_pane_autoscrolls_and_extends_into_scrollback() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.insert_test_runtime(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        let start_metrics = app
+            .state
+            .runtime_for_pane(&app.terminal_runtimes, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("initial scroll metrics");
+        let start_row = info.inner_rect.y;
+        let start_col = info.inner_rect.x + 2;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            start_col,
+            start_row,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            start_col,
+            info.inner_rect.y.saturating_sub(1),
+        ));
+
+        let end_metrics = app
+            .state
+            .runtime_for_pane(&app.terminal_runtimes, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after drag");
+        assert_eq!(
+            end_metrics.offset_from_bottom,
+            start_metrics.offset_from_bottom + 3
+        );
+
+        let selection = app.state.selection.as_ref().expect("selection after drag");
+        assert!(selection.is_visible());
+        assert_eq!(
+            selection.ordered_cells(),
+            (
+                (
+                    (start_metrics.max_offset_from_bottom - end_metrics.offset_from_bottom) as u32,
+                    2,
+                ),
+                (start_metrics.max_offset_from_bottom as u32, 2),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_dragged_selection_clears_highlight_after_copy() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.insert_test_runtime(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        let row = info.inner_rect.y;
+        let start_col = info.inner_rect.x + 1;
+        let end_col = info.inner_rect.x + 4;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            start_col,
+            row,
+        ));
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), end_col, row));
+        assert!(app.state.selection.is_some());
+
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), end_col, row));
+
+        assert!(app.state.selection.is_none());
+    }
+
+    #[tokio::test]
+    async fn drag_copy_then_click_does_not_reuse_double_click_candidate() {
+        let (mut app, info) = app_with_screen_bytes(b"alpha beta");
+        let row = info.inner_rect.y;
+        let start_col = info.inner_rect.x;
+        let end_col = info.inner_rect.x + 4;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            start_col,
+            row,
+        ));
+        assert!(app.last_pane_click.is_some());
+
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), end_col, row));
+        assert!(app.last_pane_click.is_none());
+
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), end_col, row));
+        assert!(app.last_pane_click.is_none());
+        assert_eq!(clipboard_write_content(&mut app), b"alpha");
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            start_col,
+            row,
+        ));
+
+        assert!(app.last_pane_click.is_some());
+        assert!(app.event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn double_click_selects_and_copies_word() {
+        let (mut app, info) = app_with_screen_bytes(b"alpha beta-gamma_delta@omega");
+        let col = info.inner_rect.x + 13;
+        let row = info.inner_rect.y;
+        double_click(&mut app, col, row);
+
+        assert_eq!(clipboard_write_content(&mut app), b"beta-gamma_delta@omega");
+        assert_visible_selection(&app);
+    }
+
+    #[tokio::test]
+    async fn double_click_uses_display_columns_for_wide_chars() {
+        let (mut app, info) = app_with_screen_bytes("echo 你好-world done".as_bytes());
+        let col = info.inner_rect.x + 8;
+        let row = info.inner_rect.y;
+        double_click(&mut app, col, row);
+
+        assert_eq!(clipboard_write_content(&mut app), "你好-world".as_bytes());
+        assert_visible_selection(&app);
+    }
+
+    #[tokio::test]
+    async fn double_click_copies_quoted_path_without_quotes() {
+        let line = r#"cat "/tmp/build output/log.txt""#;
+        let (mut app, info) = app_with_screen_bytes(line.as_bytes());
+        let col = info.inner_rect.x + line.find("output").expect("path segment") as u16;
+        let row = info.inner_rect.y;
+        double_click(&mut app, col, row);
+
+        assert_eq!(
+            clipboard_write_content(&mut app),
+            b"/tmp/build output/log.txt"
+        );
+        assert_visible_selection(&app);
+    }
+
+    #[tokio::test]
+    async fn double_click_excludes_trailing_punctuation() {
+        let (mut app, info) = app_with_screen_bytes(b"done.");
+        let col = info.inner_rect.x + 2;
+        let row = info.inner_rect.y;
+        double_click(&mut app, col, row);
+
+        assert_eq!(clipboard_write_content(&mut app), b"done");
+        assert_visible_selection(&app);
+    }
+
+    #[tokio::test]
+    async fn modified_pane_click_does_not_seed_double_click_copy() {
+        let (mut app, info) = app_with_screen_bytes(b"alpha beta");
+        let col = info.inner_rect.x + 7;
+        let row = info.inner_rect.y;
+
+        app.handle_mouse(modified_mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+            KeyModifiers::CONTROL,
+        ));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+
+        assert!(app.event_rx.try_recv().is_err());
+        assert!(app.selection_highlight_clear_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn pane_cell_url_resolver_finds_visible_url() {
+        let line = "see https://example.com/pr/307.";
+        let (app, info) = app_with_screen_bytes(line.as_bytes());
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let col = line.find("example").expect("url host") as u16;
+
+        assert_eq!(
+            app.state
+                .url_at_pane_cell(&app.terminal_runtimes, pane_id, 0, col)
+                .as_deref(),
+            Some("https://example.com/pr/307")
+        );
+        assert_eq!(
+            app.state.url_at_pane_cell(
+                &app.terminal_runtimes,
+                pane_id,
+                0,
+                info.inner_rect.width - 1
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pane_cell_url_resolver_prefers_osc8_hyperlink() {
+        let (app, _info) = app_with_screen_bytes(
+            b"\x1b]8;;https://example.com/hidden-target\x1b\\label\x1b]8;;\x1b\\",
+        );
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+
+        assert_eq!(
+            app.state
+                .url_at_pane_cell(&app.terminal_runtimes, pane_id, 0, 1)
+                .as_deref(),
+            Some("https://example.com/hidden-target")
+        );
+    }
+
+    #[tokio::test]
+    async fn double_click_highlight_clears_after_short_delay() {
+        let (mut app, info) = app_with_screen_bytes(b"copied");
+        let col = info.inner_rect.x + 2;
+        let row = info.inner_rect.y;
+        double_click(&mut app, col, row);
+        assert_eq!(clipboard_write_content(&mut app), b"copied");
+
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+
+        assert!(app.event_rx.try_recv().is_err());
+        assert!(app.state.selection.is_some());
+        let deadline = app
+            .selection_highlight_clear_deadline
+            .expect("highlight clear deadline");
+        assert!(app.handle_scheduled_tasks(deadline + std::time::Duration::from_millis(1), false));
+        assert!(app.state.selection.is_none());
+    }
+
+    #[tokio::test]
+    async fn double_click_is_forwarded_when_mouse_reporting_is_enabled() {
+        let (mut app, info) = app_with_screen_bytes(b"\x1b[?1002halpha beta");
+        let col = info.inner_rect.x + 8;
+        let row = info.inner_rect.y;
+        double_click(&mut app, col, row);
+
+        assert!(app.event_rx.try_recv().is_err());
+        assert!(app.state.selection.is_none());
+        assert!(app.selection_highlight_clear_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn wheel_scroll_keeps_in_progress_selection_and_extends_it() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.insert_test_runtime(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        let start_metrics = app
+            .state
+            .runtime_for_pane(&app.terminal_runtimes, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("initial scroll metrics");
+        let top_row = info.inner_rect.y;
+        let col = info.inner_rect.x + 2;
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, top_row));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, col, top_row));
+
+        let end_metrics = app
+            .state
+            .runtime_for_pane(&app.terminal_runtimes, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after wheel");
+        assert_eq!(
+            end_metrics.offset_from_bottom,
+            start_metrics.offset_from_bottom + 3
+        );
+
+        let selection = app.state.selection.as_ref().expect("selection after wheel");
+        assert!(selection.is_visible());
+        assert_eq!(
+            selection.ordered_cells(),
+            (
+                (
+                    (start_metrics.max_offset_from_bottom - end_metrics.offset_from_bottom) as u32,
+                    2,
+                ),
+                (start_metrics.max_offset_from_bottom as u32, 2),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn clicking_unfocused_pane_with_mouse_reporting_focuses_it_via_left_button() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let first_pane = ws.tabs[0].root_pane;
+        let second_pane = ws.test_split(ratatui::layout::Direction::Vertical);
+
+        let terminal_area = Rect::new(26, 2, 80, 18);
+        let pane_infos = ws.tabs[0].layout.panes(terminal_area);
+        let first_info = pane_infos
+            .iter()
+            .find(|p| p.id == first_pane)
+            .unwrap()
+            .clone();
+        let second_info = pane_infos
+            .iter()
+            .find(|p| p.id == second_pane)
+            .unwrap()
+            .clone();
+
+        ws.insert_test_runtime(
+            first_pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                first_info.inner_rect.width.max(1),
+                first_info.inner_rect.height.max(1),
+                b"",
+            ),
+        );
+        ws.insert_test_runtime(
+            second_pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                second_info.inner_rect.width.max(1),
+                second_info.inner_rect.height.max(1),
+                b"\x1b[?1002h",
+            ),
+        );
+
+        ws.tabs[0].layout.focus_pane(first_pane);
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            second_info.inner_rect.x + 2,
+            second_info.inner_rect.y + 2,
+        ));
+
+        assert_eq!(
+            app.state.workspaces[0].tabs[0].layout.focused(),
+            second_pane
+        );
+        assert_eq!(app.state.mode, Mode::Terminal);
+    }
+
+    #[tokio::test]
+    async fn clicking_unfocused_pane_with_mouse_reporting_focuses_it_via_right_button() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let first_pane = ws.tabs[0].root_pane;
+        let second_pane = ws.test_split(ratatui::layout::Direction::Vertical);
+
+        let terminal_area = Rect::new(26, 2, 80, 18);
+        let pane_infos = ws.tabs[0].layout.panes(terminal_area);
+        let first_info = pane_infos
+            .iter()
+            .find(|p| p.id == first_pane)
+            .unwrap()
+            .clone();
+        let second_info = pane_infos
+            .iter()
+            .find(|p| p.id == second_pane)
+            .unwrap()
+            .clone();
+
+        ws.insert_test_runtime(
+            first_pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                first_info.inner_rect.width.max(1),
+                first_info.inner_rect.height.max(1),
+                b"",
+            ),
+        );
+        ws.insert_test_runtime(
+            second_pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                second_info.inner_rect.width.max(1),
+                second_info.inner_rect.height.max(1),
+                b"\x1b[?1002h",
+            ),
+        );
+
+        ws.tabs[0].layout.focus_pane(first_pane);
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            second_info.inner_rect.x + 2,
+            second_info.inner_rect.y + 2,
+        ));
+
+        assert_eq!(
+            app.state.workspaces[0].tabs[0].layout.focused(),
+            second_pane
+        );
+        assert_eq!(app.state.mode, Mode::ContextMenu);
+        assert!(app.state.context_menu.is_some());
+    }
+
+    #[tokio::test]
+    async fn escape_closes_a_peeked_pane_instead_of_forwarding_to_it() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("space")];
+        app.state.active = Some(0);
+        app.state.mode = Mode::Terminal;
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.peek_agent(pane_id);
+
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Esc, KeyModifiers::empty()))
+            .await;
+
+        assert_eq!(app.state.agent_peek, None);
+        assert_eq!(app.state.mode, Mode::Terminal);
+    }
+
+    #[tokio::test]
+    async fn terminal_direct_focus_pane_shortcut_switches_focus_without_leaving_terminal_mode() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("test")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.view.pane_infos = app.state.workspaces[0]
+            .active_tab()
+            .unwrap()
+            .layout
+            .panes(Rect::new(0, 0, 80, 24));
+        let focused_before = app.state.workspaces[0].layout.focused();
+
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Left, KeyModifiers::CONTROL))
+            .await;
+
+        assert_ne!(app.state.workspaces[0].layout.focused(), focused_before);
+        assert_eq!(app.state.mode, Mode::Terminal);
+    }
+
+    #[tokio::test]
+    async fn terminal_direct_ctrl_w_closes_focused_pane() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("test")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.view.pane_infos = app.state.workspaces[0]
+            .active_tab()
+            .unwrap()
+            .layout
+            .panes(Rect::new(0, 0, 80, 24));
+        let pane_count_before = app.state.workspaces[0].layout.pane_count();
+
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('w'), KeyModifiers::CONTROL))
+            .await;
+
+        assert_eq!(
+            app.state.workspaces[0].layout.pane_count(),
+            pane_count_before - 1
+        );
+        assert_eq!(app.state.mode, Mode::Terminal);
+    }
+
+    #[tokio::test]
+    async fn direct_detach_requires_two_ctrl_q_presses() {
+        let mut app = app_for_mouse_test();
+        app.state.keybinds.detach = crate::config::ActionKeybinds::direct("ctrl+q");
+
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .await;
+
+        assert!(app.state.detach_confirm_armed(std::time::Instant::now()));
+        assert!(!app.state.detach_requested);
+        assert!(!app.state.should_quit);
+
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .await;
+
+        assert!(!app.state.detach_confirm_armed(std::time::Instant::now()));
+        assert!(!app.state.detach_requested);
+        assert!(app.state.should_quit);
+
+        let mut app = app_for_mouse_test();
+        app.state.detach_exits = false;
+        app.state.keybinds.detach = crate::config::ActionKeybinds::direct("ctrl+q");
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .await;
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .await;
+
+        assert!(app.state.detach_requested);
+        assert!(!app.state.should_quit);
+    }
+
+    #[tokio::test]
+    async fn first_ctrl_q_is_forwarded_to_focused_pane() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(0, 0, 80, 24));
+        let info = pane_infos[0].clone();
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(
+            info.inner_rect.width,
+            info.inner_rect.height,
+        );
+        ws.tabs[0].runtimes.insert(pane_id, runtime);
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+        app.state.keybinds.detach = crate::config::ActionKeybinds::direct("ctrl+q");
+
+        app.handle_terminal_key_headless(TerminalKey::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ));
+
+        let bytes = rx.try_recv().expect("first ctrl+q should reach pane");
+        assert_eq!(bytes.as_ref(), &[0x11]);
+        assert!(app.state.detach_confirm_armed(std::time::Instant::now()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn second_ctrl_q_within_window_is_not_forwarded() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(0, 0, 80, 24));
+        let info = pane_infos[0].clone();
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(
+            info.inner_rect.width,
+            info.inner_rect.height,
+        );
+        ws.tabs[0].runtimes.insert(pane_id, runtime);
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+        app.state.keybinds.detach = crate::config::ActionKeybinds::direct("ctrl+q");
+
+        let ctrl_q = TerminalKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        app.handle_terminal_key_headless(ctrl_q);
+        let _ = rx.try_recv().expect("first ctrl+q should reach pane");
+
+        app.handle_terminal_key_headless(ctrl_q);
+
+        assert!(app.state.should_quit);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_detach_confirmation_clears_on_other_key() {
+        let mut app = app_for_mouse_test();
+        app.state.keybinds.detach = crate::config::ActionKeybinds::direct("ctrl+q");
+
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+            .await;
+        app.handle_terminal_key(TerminalKey::new(KeyCode::Char('x'), KeyModifiers::empty()))
+            .await;
+
+        assert!(!app.state.detach_confirm_armed(std::time::Instant::now()));
+        assert!(!app.state.detach_requested);
+    }
+
+    fn app_with_peeked_and_docked_paste_targets() -> (
+        App,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let docked = ws.tabs[0].root_pane;
+        let peeked = ws.test_split(ratatui::layout::Direction::Horizontal);
+        let (docked_rt, docked_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let (peeked_rt, peeked_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        ws.insert_test_runtime(docked, docked_rt);
+        ws.insert_test_runtime(peeked, peeked_rt);
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(peeked)
+            .expect("peeked pane")
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("peeked terminal")
+            .set_agent_name("codex".into());
+        app.state.workspaces[0].layout.focus_pane(peeked);
+        app.state.close_pane();
+        app.state.workspaces[0].layout.focus_pane(docked);
+        app.state.peek_agent(peeked);
+        (app, docked_rx, peeked_rx)
+    }
+
+    #[tokio::test]
+    async fn paste_goes_to_the_peeked_pane_instead_of_the_docked_focus() {
+        let (mut app, mut docked_rx, mut peeked_rx) = app_with_peeked_and_docked_paste_targets();
+
+        app.handle_paste("peeked paste".into()).await;
+
+        let pasted = peeked_rx
+            .try_recv()
+            .expect("paste should reach the peeked pane");
+        assert_eq!(pasted.as_ref(), b"peeked paste");
+        assert!(
+            docked_rx.try_recv().is_err(),
+            "paste must not go to the last selected docked pane"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_paste_goes_to_the_peeked_pane_instead_of_the_docked_focus() {
+        let (mut app, mut docked_rx, mut peeked_rx) = app_with_peeked_and_docked_paste_targets();
+
+        app.route_client_events(
+            vec![crate::raw_input::RawInputEvent::Paste(
+                "client peeked paste".into(),
+            )],
+            true,
+        );
+
+        let pasted = peeked_rx
+            .try_recv()
+            .expect("headless paste should reach the peeked pane");
+        assert_eq!(pasted.as_ref(), b"client peeked paste");
+        assert!(
+            docked_rx.try_recv().is_err(),
+            "headless paste must not go to the last selected docked pane"
+        );
+    }
+
+    #[tokio::test]
+    async fn paste_without_peek_still_goes_to_the_docked_focus() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let docked = ws.tabs[0].root_pane;
+        let other = ws.test_split(ratatui::layout::Direction::Horizontal);
+        let (docked_rt, mut docked_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let (other_rt, mut other_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        ws.insert_test_runtime(docked, docked_rt);
+        ws.insert_test_runtime(other, other_rt);
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.workspaces[0].layout.focus_pane(docked);
+
+        app.handle_paste("docked paste".into()).await;
+
+        let pasted = docked_rx
+            .try_recv()
+            .expect("paste should reach the focused docked pane");
+        assert_eq!(pasted.as_ref(), b"docked paste");
+        assert!(other_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_direct_edit_scrollback_opens_editor_pane() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = Workspace::test_new("test");
+        let root_pane = workspace.tabs[0].root_pane;
+        workspace.tabs[0].runtimes.insert(
+            root_pane,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                20,
+                5,
+                4096,
+                b"alpha\nbeta\n",
+            ),
+        );
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let output_path = unique_temp_path("direct-edit-scrollback");
+        let previous_editor = std::env::var_os("EDITOR");
+        std::env::set_var(
+            "EDITOR",
+            format!("sh -c 'cp \"$1\" {}' sh", output_path.display()),
+        );
+        app.state.keybinds.edit_scrollback = crate::config::ActionKeybinds::direct("ctrl+alt+e");
+
+        app.handle_terminal_key(TerminalKey::new(
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .await;
+
+        match previous_editor {
+            Some(value) => std::env::set_var("EDITOR", value),
+            None => std::env::remove_var("EDITOR"),
+        }
+
+        let content = wait_for_file(&output_path);
+        assert!(content.contains("alpha"));
+        assert!(content.contains("beta"));
+        assert_eq!(app.state.mode, Mode::Terminal);
+
+        let _ = std::fs::remove_file(output_path);
+    }
+
+    #[tokio::test]
+    async fn direct_custom_command_runs_before_forwarding_to_pane() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("test")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let output_path = unique_temp_path("direct-custom-command");
+        let command = format!("printf direct > '{}'", output_path.display());
+        app.state.keybinds.custom_commands = vec![crate::config::CustomCommandKeybind {
+            bindings: crate::config::ActionKeybinds::direct("ctrl+alt+g"),
+            label: "ctrl+alt+g".into(),
+            command,
+            action: crate::config::CustomCommandAction::Shell,
+            description: None,
+        }];
+
+        app.handle_terminal_key(TerminalKey::new(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .await;
+
+        assert_eq!(wait_for_file(&output_path), "direct");
+        assert_eq!(app.state.mode, Mode::Terminal);
+        let _ = std::fs::remove_file(output_path);
+    }
+
+    #[tokio::test]
+    async fn direct_custom_pane_command_opens_overlay_pane() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.default_shell = "/usr/bin/true".into();
+        let (workspace, terminal, runtime) = Workspace::new(
+            std::env::current_dir().unwrap_or_else(|_| "/".into()),
+            24,
+            80,
+            app.state.pane_scrollback_limit_bytes,
+            app.state.host_terminal_theme,
+            crate::pane::PaneShellConfig::new(&app.state.default_shell, app.state.shell_mode),
+            app.event_tx.clone(),
+            app.render_notify.clone(),
+            app.render_dirty.clone(),
+        )
+        .expect("workspace should spawn");
+        app.state.workspaces = vec![workspace];
+        app.terminal_runtimes.insert(terminal.id.clone(), runtime);
+        app.state.terminals.insert(terminal.id.clone(), terminal);
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        app.state.keybinds.custom_commands = vec![crate::config::CustomCommandKeybind {
+            bindings: crate::config::ActionKeybinds::direct("ctrl+alt+g"),
+            label: "ctrl+alt+g".into(),
+            command: "printf direct-pane".into(),
+            action: crate::config::CustomCommandAction::Pane,
+            description: None,
+        }];
+
+        app.handle_terminal_key(TerminalKey::new(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .await;
+
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_count(), 2);
+        assert!(app.state.workspaces[0].tabs[0].zoomed);
+        assert_eq!(app.state.mode, Mode::Terminal);
+
+        let runtimes: Vec<_> = app.terminal_runtimes.drain().collect();
+        for (_terminal_id, runtime) in runtimes {
+            runtime.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn alt_backspace_is_forwarded_to_focused_pane() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(0, 0, 80, 24));
+        let info = pane_infos[0].clone();
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(
+            info.inner_rect.width,
+            info.inner_rect.height,
+        );
+        ws.tabs[0].runtimes.insert(pane_id, runtime);
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        let key = crate::input::parse_terminal_key_sequence("\x1b\x7f").unwrap();
+        app.handle_terminal_key_headless(key);
+
+        let bytes = rx.try_recv().unwrap();
+        assert_eq!(bytes.as_ref(), b"\x1b\x7f");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn page_up_scrolls_plain_shell_pane() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.tabs[0].runtimes.insert(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        let start_metrics = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("initial scroll metrics");
+        assert_eq!(start_metrics.offset_from_bottom, 0);
+
+        app.handle_terminal_key_headless(TerminalKey::new(KeyCode::PageUp, KeyModifiers::empty()));
+
+        let end_metrics = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after PageUp");
+        assert_eq!(
+            end_metrics.offset_from_bottom,
+            info.inner_rect.height as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn page_down_returns_to_bottom_after_page_up() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.tabs[0].runtimes.insert(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        app.handle_terminal_key_headless(TerminalKey::new(KeyCode::PageUp, KeyModifiers::empty()));
+        let after_up = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after PageUp");
+        assert!(after_up.offset_from_bottom > 0);
+
+        app.handle_terminal_key_headless(TerminalKey::new(
+            KeyCode::PageDown,
+            KeyModifiers::empty(),
+        ));
+        let after_down = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after PageDown");
+        assert_eq!(after_down.offset_from_bottom, 0);
+    }
+
+    #[tokio::test]
+    async fn page_up_release_does_not_scroll_plain_shell_pane_again() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.tabs[0].runtimes.insert(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        app.handle_terminal_key_headless(TerminalKey::new(KeyCode::PageUp, KeyModifiers::empty()));
+        let after_press = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after PageUp press");
+        assert_eq!(
+            after_press.offset_from_bottom,
+            info.inner_rect.height as usize
+        );
+
+        app.handle_terminal_key_headless(
+            TerminalKey::new(KeyCode::PageUp, KeyModifiers::empty())
+                .with_kind(KeyEventKind::Release),
+        );
+
+        let after_release = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after PageUp release");
+        assert_eq!(
+            after_release.offset_from_bottom,
+            after_press.offset_from_bottom
+        );
+    }
+
+    #[tokio::test]
+    async fn modified_page_up_does_not_host_scroll_plain_shell_pane() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        ws.tabs[0].runtimes.insert(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &numbered_lines_bytes(64),
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        app.handle_terminal_key_headless(TerminalKey::new(KeyCode::PageUp, KeyModifiers::CONTROL));
+
+        let metrics = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after modified PageUp");
+        assert_eq!(metrics.offset_from_bottom, 0);
+    }
+
+    #[tokio::test]
+    async fn page_up_forwarded_to_mouse_reporting_pane() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = ws.tabs[0].layout.panes(Rect::new(26, 2, 80, 18));
+        let info = pane_infos[0].clone();
+        let mut bytes = b"\x1b[?1002h".to_vec();
+        bytes.extend_from_slice(&numbered_lines_bytes(64));
+        ws.tabs[0].runtimes.insert(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                info.inner_rect.width,
+                info.inner_rect.height,
+                16 * 1024,
+                &bytes,
+            ),
+        );
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = pane_infos;
+
+        let start_metrics = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("initial scroll metrics");
+        assert_eq!(start_metrics.offset_from_bottom, 0);
+
+        app.handle_terminal_key_headless(TerminalKey::new(KeyCode::PageUp, KeyModifiers::empty()));
+
+        let end_metrics = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .and_then(crate::terminal::TerminalRuntime::scroll_metrics)
+            .expect("scroll metrics after PageUp");
+        // Forwarded to pane, so test runtime doesn't process it — scroll stays at bottom.
+        assert_eq!(end_metrics.offset_from_bottom, 0);
+    }
+}

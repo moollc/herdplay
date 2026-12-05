@@ -1,0 +1,342 @@
+---
+title: CLI reference
+description: Herdr commands for sessions, workspaces, tabs, panes, agents, waits, integrations, and status.
+---
+
+Herdr’s CLI talks to the running server over the same local socket API used by integrations and agents.
+
+Most commands print JSON responses. Use them from scripts when you want deterministic automation.
+
+## Launch and status
+
+```bash
+herdr                         # launch or attach to the default session
+herdr --session work          # launch or attach to a named session
+herdr --remote workbox        # attach through SSH, using local keybindings
+herdr --remote workbox --remote-keybindings server
+herdr --remote workbox --handoff
+herdr --no-session            # single-process escape hatch
+herdr --default-config        # print default config
+herdr update                  # download and install from the configured channel
+herdr update --handoff        # opt into live handoff for supported running servers
+herdr channel show            # print stable or preview
+herdr channel set preview     # opt into preview builds
+herdr channel set stable      # return to stable releases
+herdr --version               # print version
+```
+
+Status commands:
+
+```bash
+herdr status
+herdr status server
+herdr status client
+```
+
+## Account allowances
+
+```bash
+herdr usage
+herdr usage --json
+herdr usage claude-statusline
+herdr usage cursor-login
+herdr usage cursor-login --browser Brave
+herdr usage cursor-login --paste
+herdr usage cursor-login --help
+herdr usage cursor-login --refresh
+herdr usage cursor-login --status
+herdr usage cursor-login --forget
+```
+
+Allowance readings run locally without a running server. The status line command reads Claude's JSON on stdin. On macOS, `cursor-login` asks once before reading browser cookies; `--refresh` never prompts. On macOS and Linux, `--paste` accepts a Cookie header at a hidden interactive prompt, checks it, and saves the login. Open your signed-in cursor.com page, open DevTools → Network, select a cursor.com request, and copy only its **Cookie header value**. Do not pass the value as an argument or a full cURL command. Input is limited to 16 KiB; piped input is rejected. `--help` includes these steps.
+
+Pasted logins cannot refresh themselves. On expiry, sign in and run `herdr usage cursor-login --paste` again. `--status` reports the source and storage state; `--forget` removes only Herdr's login and consent. Linux uses `secret-tool`/Secret Service; if unavailable, a separate `[y/N]` prompt offers a plaintext 0600 file in a 0700 state folder. Declining saves nothing. Locked or denied keyring access is an error. Linux automatic cookie import is deferred; bare `cursor-login` reports the default browser and points to `--paste`. Windows runtime is not supported by this build.
+
+Exit codes: 0 success or declined consent, 1 error, 3 missing consent or unsupported automatic import, 4 signed out or a pasted login needing another paste. Plain and JSON readings never import a login. See [configuration](./configuration/#pane-header) for usage settings.
+
+## Server
+
+```bash
+herdr server
+herdr server stop
+herdr server reload-config
+```
+
+`herdr server` runs the headless server explicitly. Use it for supervised or service-style setups. `reload-config` applies reloadable settings without restarting panes.
+
+## Sessions
+
+```bash
+herdr session list [--json]
+herdr session attach <name>
+herdr session stop <name> [--json]
+herdr session delete <name> [--json]
+```
+
+Use `default` as the session name when you need to stop the default session explicitly.
+
+## Workspaces
+
+```bash
+herdr workspace list
+herdr workspace create [--cwd PATH] [--label TEXT] [--focus] [--no-focus]
+herdr workspace get <workspace_id>
+herdr workspace focus <workspace_id>
+herdr workspace rename <workspace_id> <label>
+herdr workspace close <workspace_id>
+```
+
+Create a workspace without stealing focus:
+
+```bash
+herdr workspace create --cwd ~/project --label api --no-focus
+```
+
+## Worktrees
+
+```bash
+herdr worktree list [--workspace ID | --cwd PATH] [--json]
+herdr worktree create [--workspace ID | --cwd PATH] [--branch NAME] [--base REF] [--path PATH] [--label TEXT] [--focus] [--no-focus] [--json]
+herdr worktree open [--workspace ID | --cwd PATH] (--path PATH | --branch NAME) [--label TEXT] [--focus] [--no-focus] [--json]
+herdr worktree remove --workspace ID [--force] [--json]
+herdr worktree land [target | --all] [--json]
+```
+
+Worktrees are normal Herdr workspaces with Git checkout provenance. `worktree create` creates a Git worktree checkout, opens it as a workspace, and groups it with the parent repo workspace. Without `--path`, a relative `[worktrees].directory` creates the checkout under `<repo>/<directory>/<branch-slug>`. An absolute or `~/` directory still creates `<directory>/<repo>/<branch-slug>`.
+
+`worktree land` accepts a workspace ID, pane name, or unique agent name. A workspace ID or `--all` lands from that space's saved worktree membership. A pane or agent name lands the linked worktree of that agent's current folder. It rebases onto the parent checkout's current branch, runs `[worktrees].verify`, and fast-forwards the parent. `--all` serializes every open linked worktree through the same operation.
+
+`workspace close` closes Herdr state only. `worktree remove` is the explicit destructive path: without `--force`, uncommitted files or commits absent from the parent branch stop it. A successful removal deletes both the checkout and its local branch.
+
+## Tabs
+
+```bash
+herdr tab list [--workspace <workspace_id>]
+herdr tab create [--workspace <workspace_id>] [--cwd PATH] [--label TEXT] [--focus] [--no-focus]
+herdr tab get <tab_id>
+herdr tab focus <tab_id>
+herdr tab rename <tab_id> <label>
+herdr tab close <tab_id>
+```
+
+## View
+
+```bash
+herdr view <part> [show|hide|toggle] [--workspace <workspace_id>] [--tab <tab_id>]
+```
+
+Folds a part of the interface away or shows it again. Without `show` or `hide`, the part is toggled. The parts:
+
+| Part | What folds | Takes |
+| --- | --- | --- |
+| `sidebar` | the whole sidebar, down to a narrow strip | nothing |
+| `spaces` | the sidebar's spaces section, down to its header and the space on screen | nothing |
+| `agent-table` | the agent table, down to its one-row header | nothing |
+| `agents` | the agent and pane rows under a space's card | `--workspace`, or the space on screen |
+| `group` | the worktree spaces under their repository's card | `--workspace`, or the space on screen |
+| `minimap` | the layout previews under tab names | `--tab`, or `--workspace` for its tabs, or every tab |
+| `usage` | the allowance meters in the agent table, the pane headers and the sidebar, together | nothing |
+
+When one call covers several minimaps, a toggle hides them all if any is shown and shows them all otherwise. A part that takes nothing refuses `--workspace` and `--tab`, and `group` refuses a space that heads no worktree group. Every fold is saved with the session, the same as when it is clicked.
+
+```bash
+herdr view minimap hide
+herdr view agents hide --workspace 2
+herdr view agent-table show
+```
+
+`herdr view agents compact|full|toggle` controls the remembered detail level
+of all sidebar agents. Compact mode shows one state-colored name per row.
+`herdr view agents show|hide --workspace ID` still shows or hides that space's
+agent area. The API uses `agent_details` with `hide`, `show`, or `toggle` for
+the global compact/full preference; it takes no workspace or tab target.
+
+## Panes
+
+```bash
+herdr pane list [--workspace <workspace_id>]
+herdr pane get <pane_id>
+herdr pane rename <pane_id> <label>|--clear
+herdr pane split <pane_id> --direction right|down [--cwd PATH] [--focus] [--no-focus]
+herdr pane close <pane_id>
+```
+
+`<pane_id>` accepts a pane ID from `pane list` or the pane's assigned name, case-insensitively. Assigned names come from a first-name word list hashed from the terminal id (`Olivia`, `Olivia-2` on collision). A manual rename still wins. Pane IDs compact when panes close; the name stays with its pane for the life of the terminal and survives restarts, so prefer names in anything longer-lived than one command. `pane list` and `pane get` return the name as a `name` field.
+
+Read output:
+
+```bash
+herdr pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N]
+herdr pane read <pane_id> --source visible --ansi
+herdr pane read <pane_id> --source recent-unwrapped --lines 120
+```
+
+Send input:
+
+```bash
+herdr pane send-text <pane_id> <text>
+herdr pane send-keys <pane_id> <key> [key ...]
+herdr pane run <pane_id> <command>
+```
+
+`pane send-keys` uses the keybinding configuration's key names. Modifiers (`ctrl`,
+`alt`, `shift`, `cmd`/`super`) accept `+` or `-` in any case: `ctrl+enter`,
+`C-Enter`, `alt-shift-x`. Named keys include `Escape`/`Esc`, `Return`/`Enter`,
+`Tab`, arrows, navigation keys and `F1`–`F35`; use `plus` or `minus` for
+punctuation in combinations. Keys use the pane's negotiated keyboard protocol.
+For a queued message, send `ctrl+enter` when the application offers “send now”;
+`Tab` remains available for applications that offer “tab to queue”.
+
+`pane run` submits text plus Enter atomically. Prefer it over `send-text` plus `send-keys Enter` for commands.
+
+Report agent state from custom hooks:
+
+```bash
+herdr pane report-agent <pane_id> \
+  --source ID \
+  --agent LABEL \
+  --state idle|working|blocked|unknown \
+  [--message TEXT] \
+  [--custom-status TEXT] \
+  [--seq N] \
+  [--agent-session-id ID] \
+  [--agent-session-path PATH]
+```
+
+`pane get`, `pane list`, `agent get`, and `agent list` include a read-only `agent_session` object when an official integration has reported a native session reference. If no native session reference is stored, the field is omitted.
+
+Those commands include `foreground_cwd` when Herdr can resolve the cwd of the foreground process controlling the pane. The existing `cwd` field remains the pane/workspace cwd used for labels and follow-cwd behavior.
+
+Report display-only pane metadata without taking over semantic state:
+
+```bash
+herdr pane report-metadata <pane_id> \
+  --source ID \
+  [--agent LABEL] \
+  [--applies-to-source ID] \
+  [--title TEXT|--clear-title] \
+  [--display-agent TEXT|--clear-display-agent] \
+  [--custom-status TEXT|--clear-custom-status] \
+  [--state-label STATUS=TEXT] \
+  [--clear-state-labels] \
+  [--seq N] \
+  [--ttl-ms N]
+```
+
+`STATUS` is one of `idle`, `working`, `blocked`, `done`, or `unknown`. `--agent` is a guard for the authoritative agent label. `--applies-to-source` is a guard for the active lifecycle authority source. Use `--display-agent` to change the visible name.
+
+## Agents
+
+```bash
+herdr agent list
+herdr agent close <target|--detached> [--idle-over SECONDS] [--force] [--dry-run|--apply] [--allow-detached] [--caller-pane ID] [--json]
+herdr agent get <target>
+herdr agent status [target]
+herdr agent read <target> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi]
+herdr agent send <target> <text>
+herdr agent prompt <target> <text>
+herdr agent rename <target> <name>|--clear
+herdr agent focus <target>
+herdr agent wait <target> --status <idle|working|blocked|unknown> [--timeout MS]
+herdr agent attach <target> [--takeover]
+herdr agent start <name> [--conversation new|resume|unknown] [--task TEXT] [--cwd PATH] [--worktree [BRANCH]] [--workspace ID] [--tab ID] [--split right|down] [--focus|--no-focus] -- <argv...>
+herdr agent worktree land [target] [--json]
+```
+
+Agent targets can be terminal IDs, pane names, unique agent names, detected or reported agent labels, or legacy pane IDs. Names and labels are agent identities. Terminal IDs and legacy pane IDs are low-level escape hatches.
+
+`agent list` includes agents set down outside a space. Their `workspace_id` and `tab_id` are `"detached"`, and their `pane_id` is a raw `p_<id>` handle. Use that handle, terminal ID, name, or unique title with `agent get`, `read`, `send`, `prompt`, or `close`.
+
+`agent close` previews by default. `--apply` ends the selected agents and their terminal runtimes; it removes docked agents directly. `pane close` keeps its existing behavior: a docked agent is set down and continues running. `--detached` selects all set-down agents, or asserts that a positional target is set down. `--idle-over SECONDS` requires a measured idle time at least that long and an idle state; missing timing is skipped. `--force` allows working or blocked agents, but never bypasses the idle filter, caller protection, or active role protection. Release an overseer or overlord role before ending its holder.
+
+The server determines caller identity from the Unix socket peer PID and process ancestry, including set-down panes. `HERDR_PANE_ID` and `--caller-pane ID` supply only a checked claim; conflicting claims receive `permission_denied`, and removing the environment variable does not change the caller. A space overseer can close agents in its own space and can add set-down agents with `--allow-detached`. The session overlord and an external operator whose process ancestry is outside every pane cover the whole session. Worker panes are denied. External peers cannot claim a pane. If peer credentials or ancestry cannot be verified, preview remains available but `--apply` returns `caller_identity_unavailable`. This guard applies to `agent close`; other socket commands retain their existing trust model. A single busy target with `--apply` returns `agent_busy`; bulk selections and previews report skipped candidates with reasons. Use `--json` for the full response or omit it for a table. Applied closes update the affected situation files and persistent role-memory audit.
+
+`agent status` prints one plain-text line per agent — name, status, and the reported session title when the agent has reported one — instead of JSON. `agent read` reads the resolved terminal stream. `agent send` writes literal text to that stream without submitting; `agent prompt` pastes the text and presses Enter, so the message arrives and submits as one. `agent get`, `agent focus`, `agent wait`, and `agent attach` require the resolved terminal to have agent identity. `agent rename` can assign that identity.
+
+`agent worktree land` lands the linked worktree of the named agent's current folder. With no target it uses the process cwd, which is the folder the agent is running in. It does not use the space the row sits in.
+
+`agent start --worktree` starts the agent in a linked worktree and leaves the harness argv unchanged. If `--cwd` is already a linked worktree, that checkout is reused and no new branch is created; an already-open workspace for that checkout is reused too. Otherwise Herdr creates a linked checkout under `[worktrees].directory` and launches the agent as that checkout's workspace. Omit `BRANCH` for a generated `worktree/...` branch. Because it owns placement, `--worktree` cannot be combined with `--workspace`, `--tab`, or `--split`.
+
+Use `pane send-text`, `pane send-keys`, `pane run`, and `terminal attach` for ordinary terminals, servers, tests, shells, or low-level terminal control. Use `pane run` when you want to submit a command with Enter.
+
+## Direct terminal attach
+
+```bash
+herdr terminal attach <terminal_id> [--takeover]
+```
+
+Detach from direct attach with `ctrl+b q`. Send literal `ctrl+b` with `ctrl+b ctrl+b`.
+
+## Waits
+
+Wait for output in a pane:
+
+```bash
+herdr wait output <pane_id> --match <text> [--source visible|recent|recent-unwrapped] [--lines N] [--timeout MS] [--regex] [--raw]
+```
+
+Wait for pane agent state:
+
+```bash
+herdr wait agent-status <pane_id> --status <idle|working|blocked|done|unknown> [--timeout MS]
+```
+
+Use `wait output` for normal commands and servers. Use `wait agent-status` for coding agents.
+
+## Integrations
+
+```bash
+herdr integration install pi
+herdr integration install omp
+herdr integration install claude
+herdr integration install codex
+herdr integration install copilot
+herdr integration install droid
+herdr integration install kimi
+herdr integration install opencode
+herdr integration install hermes
+herdr integration install qodercli
+herdr integration install grok
+herdr integration uninstall pi
+herdr integration uninstall omp
+herdr integration uninstall claude
+herdr integration uninstall codex
+herdr integration uninstall copilot
+herdr integration uninstall droid
+herdr integration uninstall kimi
+herdr integration uninstall opencode
+herdr integration uninstall hermes
+herdr integration uninstall qodercli
+herdr integration uninstall grok
+herdr integration status [--outdated-only]
+```
+
+## Shell integration
+
+```bash
+herdr shell-init powershell
+```
+
+Prints the profile snippet PowerShell needs to report its working directory to Herdr over OSC 7. Required for `powershell.exe` started from WSL, where `/proc` cannot see the shell's location. See [PowerShell on WSL](/docs/configuration/#powershell-on-wsl).
+
+## Read sources
+
+| Source | Meaning |
+| --- | --- |
+| `visible` | Current rendered screen. Best for UI feedback loops. |
+| `recent` | Recent scrollback with terminal wrapping. |
+| `recent-unwrapped` | Recent scrollback without soft wrapping. Best for logs. |
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `HERDR_CONFIG_PATH` | Override the config file path. |
+| `HERDR_SESSION` | Select a named session for CLI commands. |
+| `HERDR_SOCKET_PATH` | Low-level socket path override. |
+| `HERDR_LOG` | Set log filter, for example `HERDR_LOG=herdr=debug`. |
+| `HERDR_DISABLE_SOUND` | Disable sound playback even when sound notifications are enabled. |
+
+### Structured fresh-agent tasks
+
+`agent start NAME --conversation new --task TEXT -- HARNESS` gives a known harness its first task with Herdr orientation. `HARNESS` must be the only argv word, and may be an absolute path. Placement and worktree options work as usual. Omit `--task` for an idle fresh conversation; the first nonblank `agent prompt` supplies orientation. Subsequent prompts are literal. `resume` and `unknown` session intent preserve ordinary argv and reject a separate task field. With the Herdr Codex integration installed in the client’s `CODEX_HOME`, a client supporting SessionStart `additionalContext` receives orientation before its first task even when launched through a shell or an external panel. Resume and compact events do not receive it. Other raw launches need a supported startup context integration; literal bytes alone do not establish freshness. The first slash command must be `/who`; other slash commands require an existing session or the literal argv route.

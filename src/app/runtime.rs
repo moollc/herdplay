@@ -1,0 +1,2058 @@
+use std::time::{Duration, Instant};
+
+use crossterm::terminal;
+
+use super::{
+    auto_updates_enabled, repeat_key_identity, App, Mode, AGENT_MODEL_REFRESH_INTERVAL,
+    ANIMATION_INTERVAL, AUTO_UPDATE_CHECK_INTERVAL, GIT_REMOTE_STATUS_REFRESH_INTERVAL,
+    MIN_RENDER_INTERVAL, PLAYER_POLL_INTERVAL, RESIZE_POLL_INTERVAL, SELECTION_AUTOSCROLL_INTERVAL,
+    USAGE_REFRESH_INTERVAL,
+};
+use crate::detect::AgentState;
+use crate::events::AppEvent;
+use crate::workspace::{GitStatusCacheEntry, Workspace, WorkspaceGitStatus};
+use std::collections::HashMap;
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The newest time any agent finished a turn, across every terminal.
+fn latest_finish_stamp(state: &crate::app::AppState) -> Option<std::time::SystemTime> {
+    state
+        .terminals
+        .values()
+        .filter_map(|terminal| terminal.agent_last_finished_at)
+        .max()
+}
+
+/// A refresh is due when the newest finish moved to a later one. An agent
+/// going working to done sets a new stamp; done to done leaves it alone.
+pub(crate) fn usage_finish_triggers(
+    seen: Option<std::time::SystemTime>,
+    now: Option<std::time::SystemTime>,
+) -> bool {
+    now.is_some() && now != seen
+}
+
+/// Alerts speak unless the config turned them off or `SPEAK=0`.
+pub(crate) fn usage_alerts_enabled(configured: bool, speak_env: Option<&str>) -> bool {
+    configured && speak_env != Some("0")
+}
+
+/// Drops alerts the bar contradicts: a window already over (its reset is in
+/// the past, the bar says idle) or a provider whose login is gone (the bar
+/// says login). An alert with no reading to check is kept.
+pub(crate) fn alerts_worth_speaking(
+    alerts: Vec<(crate::usage::Provider, crate::usage::WindowKind)>,
+    snapshot: Option<&crate::usage::UsageSnapshot>,
+    now: u64,
+) -> Vec<(crate::usage::Provider, crate::usage::WindowKind)> {
+    use crate::usage::UsageProblem;
+    alerts
+        .into_iter()
+        .filter(|(provider, kind)| {
+            let Some(usage) =
+                snapshot.and_then(|s| s.providers.iter().find(|u| u.provider == *provider))
+            else {
+                return true;
+            };
+            if matches!(
+                usage.problem,
+                Some(UsageProblem::LoginExpired | UsageProblem::NoLogin)
+            ) {
+                return false;
+            }
+            !usage
+                .windows
+                .iter()
+                .filter(|w| w.kind == *kind)
+                .any(|w| w.resets_at.is_some_and(|at| at <= now))
+        })
+        .collect()
+}
+
+/// Runs an optional alert program on the worker, with the phrase as its last argument.
+fn speak_usage_alert(command: &str, phrase: &str) {
+    crate::platform::usage::speak_alert(command, phrase);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceGitRefreshItem {
+    /// The space the answer belongs to, or `None` for a set-down agent, which
+    /// belongs to no space and is addressed by its pane alone.
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) pane_id: Option<crate::layout::PaneId>,
+    pub(crate) resolved_identity_cwd: std::path::PathBuf,
+    pub(crate) cache_key: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceGitRefreshTarget {
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) pane_id: Option<crate::layout::PaneId>,
+    pub(crate) resolved_identity_cwd: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceGitRefreshJob {
+    pub(crate) cache_key: std::path::PathBuf,
+    pub(crate) status_cwd: std::path::PathBuf,
+    pub(crate) cached: Option<GitStatusCacheEntry>,
+    pub(crate) targets: Vec<WorkspaceGitRefreshTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceGitRefreshOutput {
+    pub(crate) results: Vec<WorkspaceGitStatus>,
+    pub(crate) cache_updates: Vec<(std::path::PathBuf, GitStatusCacheEntry)>,
+}
+
+impl App {
+    pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
+        let terminal_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
+        if !terminal_ids.is_empty() {
+            self.prune_closed_task_panes();
+        }
+        for terminal_id in terminal_ids {
+            if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
+                runtime.terminate_agent_processes();
+                runtime.shutdown();
+            }
+        }
+    }
+
+    pub(crate) fn drain_api_requests(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.api_rx.try_recv() {
+            changed |= self.handle_api_request_message(msg);
+            self.shutdown_detached_terminal_runtimes();
+        }
+        changed
+    }
+
+    pub(super) fn handle_api_request_message(
+        &mut self,
+        msg: crate::api::ApiRequestMessage,
+    ) -> bool {
+        let previous_mode = self.state.mode;
+        let mut changed = crate::api::request_changes_ui(&msg.request);
+        let skip_default_workspace = matches!(
+            &msg.request.method,
+            crate::api::schema::Method::ServerStop(_)
+                | crate::api::schema::Method::ServerLiveHandoff(_)
+                | crate::api::schema::Method::AgentClose(_)
+        );
+        let response = self.handle_api_request(msg.request);
+        if !skip_default_workspace {
+            changed |= self.ensure_default_workspace();
+        }
+        let _ = msg.respond_to.send(response);
+        self.sync_prefix_input_source(previous_mode);
+        changed
+    }
+
+    pub(super) async fn handle_raw_input_batch(
+        &mut self,
+        first: crate::raw_input::RawInputEvent,
+    ) -> bool {
+        let mut changed = self.handle_raw_input_event(first).await;
+
+        while let Some(rx) = self.input_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(event) => changed |= self.handle_raw_input_event(event).await,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.input_rx = None;
+                    break;
+                }
+            }
+        }
+
+        changed
+    }
+
+    pub(super) async fn handle_raw_input_event(
+        &mut self,
+        event: crate::raw_input::RawInputEvent,
+    ) -> bool {
+        let previous_mode = self.state.mode;
+        let changed = match event {
+            crate::raw_input::RawInputEvent::Key(key) => {
+                let key_id = repeat_key_identity(&key);
+                match key.kind {
+                    crossterm::event::KeyEventKind::Press => {
+                        if self.state.mode == Mode::Terminal {
+                            self.suppressed_repeat_keys.remove(&key_id);
+                        } else {
+                            self.suppressed_repeat_keys.insert(key_id);
+                        }
+                        self.handle_key(key).await;
+                        true
+                    }
+                    crossterm::event::KeyEventKind::Repeat => {
+                        if self.state.mode == Mode::Terminal
+                            && !self.suppressed_repeat_keys.contains(&key_id)
+                        {
+                            self.handle_key(key).await;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    crossterm::event::KeyEventKind::Release => {
+                        self.suppressed_repeat_keys.remove(&key_id);
+                        false
+                    }
+                }
+            }
+            crate::raw_input::RawInputEvent::Paste(text) => {
+                self.handle_paste(text).await;
+                true
+            }
+            crate::raw_input::RawInputEvent::Mouse(mouse) => {
+                if self.state.mouse_capture {
+                    self.handle_mouse(mouse);
+                } else {
+                    self.state
+                        .handle_pane_mouse_only(&self.terminal_runtimes, mouse);
+                }
+                true
+            }
+            crate::raw_input::RawInputEvent::OuterFocusGained => {
+                if self.state.redraw_on_focus_gained {
+                    self.request_full_redraw();
+                }
+                self.state.outer_terminal_focus = Some(true);
+                true
+            }
+            crate::raw_input::RawInputEvent::OuterFocusLost => {
+                let was_focused = self.state.outer_terminal_focus != Some(false);
+                self.state.outer_terminal_focus = Some(false);
+                // Repaint so focus chrome and the pane cursor drop on the way out.
+                was_focused
+            }
+            crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
+                self.update_host_terminal_theme(kind, color)
+            }
+            crate::raw_input::RawInputEvent::Unsupported => false,
+        };
+        self.sync_prefix_input_source(previous_mode);
+        self.shutdown_detached_terminal_runtimes();
+        changed
+    }
+
+    fn handle_resize_poll(&mut self) -> bool {
+        let Ok(size) = terminal::size() else {
+            return false;
+        };
+        if self.last_terminal_size != Some(size) {
+            self.last_terminal_size = Some(size);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_scheduled_tasks(&mut self, now: Instant, geometry_dirty: bool) -> bool {
+        let mut changed = false;
+        let mut resized = false;
+
+        self.sync_animation_timer(now);
+
+        if now >= self.next_resize_poll {
+            resized = self.handle_resize_poll();
+            changed |= resized;
+            self.next_resize_poll = now + RESIZE_POLL_INTERVAL;
+        }
+
+        if self
+            .config_diagnostic_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.config_diagnostic_deadline = None;
+            self.state.config_diagnostic = None;
+            changed = true;
+        }
+
+        if self.toast_deadline.is_some_and(|deadline| now >= deadline) {
+            self.toast_deadline = None;
+            self.state.toast = None;
+            changed = true;
+        }
+
+        if self.state.copy_feedback.is_some() && self.copy_feedback_deadline.is_none() {
+            self.copy_feedback_deadline = Some(now + super::COPY_FEEDBACK_DURATION);
+            changed = true;
+        }
+        if self
+            .copy_feedback_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.copy_feedback_deadline = None;
+            self.state.copy_feedback = None;
+            changed = true;
+        }
+
+        if self
+            .next_animation_tick
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.state.spinner_tick = self.state.spinner_tick.wrapping_add(1);
+            self.next_animation_tick = None;
+            changed = true;
+        }
+
+        if self
+            .selection_autoscroll_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.tick_selection_autoscroll(now);
+            changed = true;
+        }
+
+        changed |= self.tick_commander(now);
+        changed |= self.clear_due_selection_highlight(now);
+
+        self.start_git_status_refresh_if_due(now);
+        self.start_usage_refresh_if_due(now);
+        changed |= self.usage_redraw_due(now);
+        changed |= self.start_agent_model_refresh_if_due(now);
+        changed |= self.poll_player_if_due(now);
+        changed |= self.poll_board_if_due(now);
+
+        if self
+            .next_auto_update_check
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.run_auto_update_check();
+        }
+
+        if self
+            .session_save_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.save_session_now();
+        }
+
+        if let Some(deadline) = self
+            .agent_metadata_deadline
+            .filter(|deadline| now >= *deadline)
+        {
+            let previous_toast = self.state.toast.clone();
+            for update in self.state.expire_agent_metadata_at(deadline, now) {
+                self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
+                self.emit_pane_state_update(&update);
+            }
+            self.sync_agent_metadata_deadline();
+            changed = true;
+        }
+
+        changed |= self.flush_agent_notifications(now);
+        if geometry_dirty || resized {
+            self.pending_agent_resume_deadline = None;
+        } else {
+            self.sync_pending_agent_resume_deadline(now);
+            changed |= self.start_pending_agent_resumes(self.pending_agent_resume_due(now));
+        }
+        changed |= self.advance_agent_restarts(now);
+        changed |= self.advance_overseer(now);
+        changed |= self.advance_allowance_guard(now);
+        self.sync_animation_timer(now);
+        changed
+    }
+
+    /// Clears temporary copied-token highlights, such as after double-click copy.
+    pub(crate) fn clear_due_selection_highlight(&mut self, now: Instant) -> bool {
+        if self
+            .selection_highlight_clear_deadline
+            .is_none_or(|deadline| now < deadline)
+        {
+            return false;
+        }
+
+        self.selection_highlight_clear_deadline = None;
+        if self
+            .state
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !selection.is_in_progress())
+        {
+            self.state.clear_selection();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn sync_agent_metadata_deadline(&mut self) {
+        self.agent_metadata_deadline = self.state.next_agent_metadata_expiry();
+    }
+
+    pub(crate) fn sync_animation_timer(&mut self, now: Instant) {
+        self.sync_animation_timer_with_interval(now, ANIMATION_INTERVAL);
+    }
+
+    pub(crate) fn sync_headless_animation_timer(&mut self, now: Instant) {
+        self.sync_animation_timer_with_interval(now, crate::app::HEADLESS_ANIMATION_INTERVAL);
+    }
+
+    fn sync_animation_timer_with_interval(&mut self, now: Instant, interval: Duration) {
+        if self.agent_panel_has_animation() {
+            self.next_animation_tick.get_or_insert(now + interval);
+        } else if self.agent_panel_has_timing() {
+            self.next_animation_tick
+                .get_or_insert(now + Duration::from_secs(1));
+        } else {
+            self.next_animation_tick = None;
+        }
+    }
+
+    fn agent_panel_has_timing(&self) -> bool {
+        self.state.terminals.values().any(|terminal| {
+            terminal.agent_run_started_at.is_some() || terminal.agent_last_finished_at.is_some()
+        })
+    }
+
+    /// Working agents and opted-in completion blinks keep status animations ticking,
+    /// including the focused pane and set-down agents shown in a peek.
+    fn agent_panel_has_animation(&self) -> bool {
+        crate::ui::tasks_has_animation(&self.state)
+            || self.state.workspaces.iter().any(|ws| {
+                ws.has_working_pane(&self.state.terminals)
+                    || (self.state.pane_header().finished_blink
+                        && ws
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.has_unseen_idle_pane(&self.state.terminals)))
+            })
+            || self.state.detached_agents.iter().any(|agent| {
+                self.state
+                    .terminals
+                    .get(&agent.pane.attached_terminal_id)
+                    .is_some_and(|terminal| {
+                        terminal.state == AgentState::Working
+                            || (self.state.pane_header().finished_blink
+                                && terminal.state == AgentState::Idle
+                                && !agent.pane.seen)
+                    })
+            })
+    }
+
+    pub(crate) fn tick_selection_autoscroll(&mut self, now: Instant) {
+        let Some(autoscroll) = self.state.selection_autoscroll.clone() else {
+            // Self-heal: state cleared but deadline leaked
+            self.selection_autoscroll_deadline = None;
+            return;
+        };
+
+        // Selection must still be in progress for autoscroll to continue
+        let Some(pane_id) = self.state.selection.as_ref().map(|s| s.pane_id) else {
+            self.stop_selection_autoscroll();
+            return;
+        };
+        if !self
+            .state
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.is_dragging())
+        {
+            self.stop_selection_autoscroll();
+            return;
+        }
+
+        // Rect-change detection: if inner_rect changed since drag, stop
+        let current_rect = self
+            .state
+            .pane_info_by_id(pane_id)
+            .map(|info| info.inner_rect);
+        if current_rect != Some(autoscroll.inner_rect) {
+            self.stop_selection_autoscroll();
+            return;
+        }
+
+        // Scrollback boundary detection via ScrollMetrics — fail-closed if unavailable
+        let Some(metrics) = self
+            .state
+            .pane_scroll_metrics(&self.terminal_runtimes, pane_id)
+        else {
+            self.stop_selection_autoscroll();
+            return;
+        };
+        match autoscroll.direction {
+            crate::app::state::SelectionAutoscrollDirection::Up => {
+                let at_top = metrics.offset_from_bottom >= metrics.max_offset_from_bottom;
+                if at_top {
+                    self.stop_selection_autoscroll();
+                    return;
+                }
+                self.state
+                    .scroll_pane_up(&self.terminal_runtimes, pane_id, 1);
+            }
+            crate::app::state::SelectionAutoscrollDirection::Down => {
+                let at_bottom = metrics.offset_from_bottom == 0;
+                if at_bottom {
+                    self.stop_selection_autoscroll();
+                    return;
+                }
+                self.state
+                    .scroll_pane_down(&self.terminal_runtimes, pane_id, 1);
+            }
+        }
+
+        // Extend selection cursor to last known mouse position
+        self.state.update_selection_cursor(
+            &self.terminal_runtimes,
+            pane_id,
+            autoscroll.last_mouse_screen_col,
+            autoscroll.last_mouse_screen_row,
+        );
+
+        // Reschedule
+        self.selection_autoscroll_deadline = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
+    }
+
+    pub(crate) fn stop_selection_autoscroll(&mut self) {
+        self.state.stop_selection_autoscroll_state();
+        self.selection_autoscroll_deadline = None;
+    }
+
+    pub(crate) fn can_render_now(&self, now: Instant) -> bool {
+        match self.last_render_at {
+            Some(last_render_at) => now.duration_since(last_render_at) >= MIN_RENDER_INTERVAL,
+            None => true,
+        }
+    }
+
+    pub(crate) fn run_auto_update_check(&mut self) {
+        if !auto_updates_enabled(self.no_session) {
+            self.next_auto_update_check = None;
+            return;
+        }
+
+        self.next_auto_update_check = self
+            .state
+            .update_available
+            .is_none()
+            .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL);
+
+        if self.state.update_available.is_some() {
+            return;
+        }
+
+        let update_tx = self.event_tx.clone();
+        std::thread::spawn(move || crate::update::auto_update(update_tx));
+    }
+
+    pub(crate) fn poll_board_if_due(&mut self, now: Instant) -> bool {
+        let recent_files_root = self
+            .state
+            .tasks
+            .configured
+            .then(|| {
+                self.state
+                    .active
+                    .and_then(|index| self.state.workspaces.get(index))
+                    .map(|workspace| workspace.identity_cwd.clone())
+            })
+            .flatten();
+        // Include every workspace and all agent terminals, including inactive
+        // tabs and set-down panes. Current cwd queries run on the watcher worker.
+        let roots = self
+            .state
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.identity_cwd.clone())
+            .chain(
+                self.state
+                    .terminals
+                    .values()
+                    .filter(|terminal| terminal.effective_known_agent().is_some())
+                    .map(|terminal| terminal.cwd.clone()),
+            );
+        let processes = self
+            .state
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace.tabs.first())
+            .filter_map(|tab| tab.terminal_id(tab.root_pane))
+            .chain(
+                self.state
+                    .terminals
+                    .iter()
+                    .filter(|(_, terminal)| terminal.effective_known_agent().is_some())
+                    .map(|(id, _)| id),
+            )
+            .filter_map(|id| self.terminal_runtimes.get(id))
+            .map(|runtime| runtime.child_pid());
+        self.recent_files_watcher.sync_roots(roots, processes);
+        self.board_watcher.poll(now, &mut self.state.board)
+            | self.tasks_watcher.poll(now, &mut self.state.tasks)
+            | self
+                .recent_files_watcher
+                .poll(now, recent_files_root, &mut self.state.recent_files)
+    }
+
+    pub(crate) fn poll_player_if_due(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_player_poll) < PLAYER_POLL_INTERVAL {
+            return false;
+        }
+        self.last_player_poll = now;
+        let snapshot = crate::ui::player::snapshot_changed(&mut self.last_player_snapshot);
+        let playlist = crate::ui::player::playlist_changed(&mut self.last_player_playlist);
+        let density = crate::ui::player::density_changed(&mut self.last_player_density);
+        snapshot || playlist || density
+    }
+
+    pub(crate) fn start_git_status_refresh_if_due(&mut self, now: Instant) {
+        let Some(deadline) = self.git_refresh_deadline() else {
+            return;
+        };
+
+        if now < deadline {
+            return;
+        }
+
+        let workspaces = self.workspace_git_refresh_items();
+
+        if workspaces.is_empty() {
+            self.last_git_remote_status_refresh = now;
+            return;
+        }
+
+        self.git_refresh_in_flight = true;
+        let event_tx = self.event_tx.clone();
+        let cache = self.git_status_cache.clone();
+        std::thread::spawn(move || {
+            let output = refresh_workspace_git_statuses_with_cache(workspaces, &cache);
+            let _ = event_tx.blocking_send(AppEvent::GitStatusRefreshed {
+                results: output.results,
+                cache_updates: output.cache_updates,
+            });
+        });
+    }
+
+    /// Reads allowances in the background when one is due: at start up, when
+    /// an agent finishes a turn, and every five minutes. One at a time.
+    pub(crate) fn start_usage_refresh_if_due(&mut self, now: Instant) {
+        let stamp = latest_finish_stamp(&self.state);
+        if usage_finish_triggers(self.usage_finish_stamp, stamp) {
+            self.mark_usage_refresh_due(now);
+        }
+        self.usage_finish_stamp = stamp;
+
+        let Some(deadline) = self.usage_refresh_deadline() else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        let want = crate::ui::usage_bar::providers_present(&self.state);
+        if want.is_empty() {
+            self.last_usage_refresh = now;
+            return;
+        }
+        self.usage_refresh_in_flight = true;
+        let event_tx = self.event_tx.clone();
+        let usage = std::sync::Arc::clone(&self.usage_state);
+        // Every Codex pane, not only when GPT is wanted: an OpenRouter pane is a Codex
+        // process too, and only the worker can tell the two apart.
+        let codex_terminals: Vec<(crate::terminal::TerminalId, u32)> = self
+            .state
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.effective_known_agent() == Some(crate::detect::Agent::Codex))
+            .filter_map(|(id, _)| {
+                self.terminal_runtimes
+                    .get(id)
+                    .map(|runtime| (id.clone(), runtime.child_pid()))
+            })
+            .filter(|(_, pid)| *pid > 0)
+            .collect();
+        let alerts_on = self.state.usage_config.alerts;
+        let alert_command = self.state.usage_config.alert_command.clone();
+        std::thread::spawn(move || {
+            let epoch = epoch_secs();
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut usage = usage
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let shell_pids: Vec<u32> = codex_terminals.iter().map(|(_, pid)| *pid).collect();
+                usage.set_codex_panes(shell_pids);
+                let openrouter_pids = usage.resolve_openrouter_panes();
+                let openrouter_terminals: std::collections::HashSet<crate::terminal::TerminalId> =
+                    codex_terminals
+                        .iter()
+                        .filter(|(_, pid)| openrouter_pids.contains(pid))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                let _ = event_tx.blocking_send(AppEvent::UsagePanesResolved {
+                    terminals: openrouter_terminals,
+                });
+                let mut providers = want.clone();
+                if !openrouter_pids.is_empty()
+                    && !providers.contains(&crate::usage::Provider::OpenRouter)
+                {
+                    providers.push(crate::usage::Provider::OpenRouter);
+                }
+                let snapshot = usage.refresh_worker(&providers, epoch, |snapshot| {
+                    let _ = event_tx.blocking_send(AppEvent::UsageRefreshed {
+                        snapshot: Some(snapshot),
+                        finished: false,
+                    });
+                });
+                let alerts = usage.take_alerts(&snapshot);
+                (snapshot, alerts)
+            }));
+            let (snapshot, alerts) = match ran {
+                Ok((snapshot, alerts)) => (Some(snapshot), alerts),
+                Err(_) => (None, Vec::new()),
+            };
+            let snapshot_for_alerts = snapshot.clone();
+            // Neither snapshot publication can release the guard while login runs.
+            let _ = event_tx.blocking_send(AppEvent::UsageRefreshed {
+                snapshot: None,
+                finished: true,
+            });
+            if usage_alerts_enabled(alerts_on, std::env::var("SPEAK").ok().as_deref()) {
+                let snapshot = snapshot_for_alerts;
+                for (provider, kind) in alerts_worth_speaking(alerts, snapshot.as_ref(), epoch) {
+                    speak_usage_alert(
+                        &alert_command,
+                        &crate::ui::usage_bar::alert_phrase(provider, kind),
+                    );
+                }
+            }
+        });
+    }
+
+    /// Makes a refresh due now. While one is in flight its answer may predate
+    /// this request, so the request is remembered and survives the answer.
+    pub(crate) fn mark_usage_refresh_due(&mut self, now: Instant) {
+        if self.usage_refresh_in_flight {
+            self.usage_refresh_due_after_in_flight = true;
+            return;
+        }
+        self.last_usage_refresh = now.checked_sub(USAGE_REFRESH_INTERVAL).unwrap_or(now);
+        self.usage_refresh_due_after_in_flight = false;
+    }
+
+    /// A refresh answered: the next one is five minutes out, unless a turn
+    /// finished while it ran, in which case it is due again at once.
+    pub(crate) fn usage_refresh_landed(&mut self, now: Instant) {
+        self.usage_refresh_in_flight = false;
+        if self.usage_refresh_due_after_in_flight {
+            self.usage_refresh_due_after_in_flight = false;
+            self.mark_usage_refresh_due(now);
+        } else {
+            self.last_usage_refresh = now;
+        }
+    }
+
+    pub(crate) fn usage_refresh_deadline(&self) -> Option<Instant> {
+        (!self.usage_refresh_in_flight && !self.state.workspaces.is_empty())
+            .then_some(self.last_usage_refresh + USAGE_REFRESH_INTERVAL)
+    }
+
+    /// The moment a countdown, a stale mark, or a low window's reset next changes.
+    pub(crate) fn sync_usage_redraw_deadline(&mut self) {
+        let present = crate::ui::usage_bar::providers_present(&self.state);
+        let now = epoch_secs();
+        let mut next =
+            self.state.usage_snapshot.as_ref().and_then(|snapshot| {
+                crate::ui::usage_bar::next_change_secs(snapshot, &present, now)
+            });
+        if let Some(snapshot) = self.state.usage_snapshot.as_ref() {
+            let usage = self
+                .usage_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(secs) = usage.recovery_wake_secs(snapshot, now) {
+                next = Some(next.map_or(secs, |cur| cur.min(secs)));
+            }
+        }
+        self.usage_redraw_deadline = next.map(|secs| Instant::now() + Duration::from_secs(secs));
+    }
+
+    /// Speaks a recovery and, when `alert_pane` is set, types that line into
+    /// the named pane. A missing pane is skipped. `SPEAK=0` silences both.
+    pub(crate) fn announce_allowance_recoveries(&mut self) {
+        let Some(snapshot) = self.state.usage_snapshot.clone() else {
+            return;
+        };
+        let recoveries = {
+            let mut usage = self
+                .usage_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            usage.take_recoveries(&snapshot, epoch_secs())
+        };
+        if recoveries.is_empty() {
+            return;
+        }
+        let speak = usage_alerts_enabled(
+            self.state.usage_config.alerts && self.state.usage_config.alert_on_recovery,
+            std::env::var("SPEAK").ok().as_deref(),
+        );
+        let command = self.state.usage_config.alert_command.clone();
+        for recovery in recoveries {
+            let phrase = crate::ui::usage_bar::recovery_phrase(
+                recovery.provider,
+                recovery.kind,
+                recovery.reset,
+                recovery.left_pct,
+            );
+            if speak {
+                let command = command.clone();
+                let spoken = phrase.clone();
+                std::thread::spawn(move || speak_usage_alert(&command, &spoken));
+                self.ping_alert_pane(&phrase);
+            }
+        }
+    }
+
+    pub(super) fn ping_alert_pane(&mut self, phrase: &str) {
+        let name = self.state.usage_config.alert_pane.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&name) else {
+            return;
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            return;
+        };
+        let _ = runtime.try_send_bytes(bytes::Bytes::from(format!("{phrase}\n")));
+    }
+
+    /// True when a countdown on screen has changed text, so a redraw is due.
+    pub(crate) fn usage_redraw_due(&mut self, now: Instant) -> bool {
+        if self
+            .usage_redraw_deadline
+            .is_none_or(|deadline| now < deadline)
+        {
+            return false;
+        }
+        self.announce_allowance_recoveries();
+        self.sync_usage_redraw_deadline();
+        true
+    }
+
+    pub(crate) fn mark_git_status_refresh_due(&mut self, now: Instant) {
+        if self.git_refresh_in_flight {
+            self.git_refresh_due_after_in_flight = true;
+            return;
+        }
+        self.last_git_remote_status_refresh = now
+            .checked_sub(GIT_REMOTE_STATUS_REFRESH_INTERVAL)
+            .unwrap_or(now);
+        self.git_refresh_due_after_in_flight = false;
+    }
+
+    pub(crate) fn git_refresh_deadline(&self) -> Option<Instant> {
+        (!self.git_refresh_in_flight && !self.state.workspaces.is_empty())
+            .then_some(self.last_git_remote_status_refresh + GIT_REMOTE_STATUS_REFRESH_INTERVAL)
+    }
+
+    /// Kick off a background refresh of per-terminal agent model info when the
+    /// interval elapsed. Returns true when stale model info was cleared and a
+    /// re-render is needed.
+    pub(crate) fn start_agent_model_refresh_if_due(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.agent_model_refresh_deadline() else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+
+        let mut jobs = Vec::new();
+        let mut cleared = false;
+        let mut provider_mapping_cleared = false;
+        for (terminal_id, terminal) in self.state.terminals.iter_mut() {
+            let pi_session = terminal.provider_probe_session_path();
+            if !pi_session.as_ref().is_some_and(|session_id| {
+                self.agent_model_cache
+                    .get(terminal_id)
+                    .is_some_and(|entry| entry.session_id == *session_id)
+            }) {
+                provider_mapping_cleared |=
+                    self.state.usage_openrouter_pi_terminals.remove(terminal_id);
+            }
+            match terminal.model_probe_session() {
+                Some((agent, session_id)) => {
+                    let cached = self
+                        .agent_model_cache
+                        .get(terminal_id)
+                        .filter(|entry| entry.session_id == session_id)
+                        .cloned();
+                    jobs.push(crate::agent_model::AgentModelRefreshJob {
+                        terminal_id: terminal_id.clone(),
+                        agent,
+                        session_id,
+                        cached,
+                    });
+                }
+                None => {
+                    if let Some(session_id) = pi_session {
+                        let cached = self
+                            .agent_model_cache
+                            .get(terminal_id)
+                            .filter(|entry| entry.session_id == session_id)
+                            .cloned();
+                        jobs.push(crate::agent_model::AgentModelRefreshJob {
+                            terminal_id: terminal_id.clone(),
+                            agent: crate::detect::Agent::Pi,
+                            session_id,
+                            cached,
+                        });
+                        continue;
+                    }
+                    self.agent_model_cache.remove(terminal_id);
+                    provider_mapping_cleared |=
+                        self.state.usage_openrouter_pi_terminals.remove(terminal_id);
+                    if terminal.model_info.take().is_some() {
+                        cleared = true;
+                    }
+                    if terminal.session_title.take().is_some() {
+                        cleared = true;
+                    }
+                }
+            }
+        }
+
+        if provider_mapping_cleared {
+            self.mark_usage_refresh_due(now);
+            cleared = true;
+        }
+
+        if jobs.is_empty() {
+            self.last_agent_model_refresh = now;
+            return cleared;
+        }
+
+        self.agent_model_refresh_in_flight = true;
+        let event_tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let results = crate::agent_model::refresh_agent_model_infos(jobs);
+            let _ = event_tx.blocking_send(AppEvent::AgentModelRefreshed { results });
+        });
+        cleared
+    }
+
+    pub(crate) fn start_pending_summary_refresh(&mut self) -> bool {
+        let Some(pane_id) = self.state.request_refresh_summary.take() else {
+            return false;
+        };
+        self.start_summary_refresh(pane_id);
+        true
+    }
+
+    fn start_summary_refresh(&mut self, pane_id: crate::layout::PaneId) {
+        let Some(terminal_id) = self.state.terminal_id_for_any_pane(pane_id) else {
+            return;
+        };
+        if !self.summary_refresh_in_flight.insert(terminal_id.clone()) {
+            return;
+        }
+        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+            self.summary_refresh_in_flight.remove(&terminal_id);
+            return;
+        };
+        let Some((agent, session_id)) = terminal.model_probe_session() else {
+            self.summary_refresh_in_flight.remove(&terminal_id);
+            return;
+        };
+        let grok_job = crate::agent_summary::GrokSummaryJob {
+            terminal_id: terminal_id.clone(),
+            session_id: session_id.clone(),
+            agent,
+            cwd: terminal.cwd.clone(),
+            prompt: self.state.refresh_summary_prompt(),
+            latest_requests: crate::agent_model::latest_user_requests(agent, &session_id, 3),
+        };
+        if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+            terminal.summary_refreshing = true;
+        }
+        let heuristic_job = crate::agent_model::AgentModelRefreshJob {
+            terminal_id: terminal_id.clone(),
+            agent,
+            session_id: session_id.clone(),
+            cached: None,
+        };
+        let event_tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let title = match crate::agent_summary::run_grok_summary(&grok_job) {
+                Ok(title) => Some(title),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        session_id = %grok_job.session_id,
+                        "headless grok summary failed; falling back to the session-log prompt"
+                    );
+                    crate::agent_model::refresh_agent_model_infos(vec![heuristic_job])
+                        .into_iter()
+                        .next()
+                        .and_then(|result| result.entry.title)
+                }
+            };
+            let _ = event_tx.blocking_send(AppEvent::SummaryRefreshed {
+                terminal_id: grok_job.terminal_id,
+                session_id: grok_job.session_id,
+                title,
+            });
+        });
+    }
+
+    pub(crate) fn agent_model_refresh_deadline(&self) -> Option<Instant> {
+        (!self.agent_model_refresh_in_flight && !self.state.terminals.is_empty())
+            .then_some(self.last_agent_model_refresh + AGENT_MODEL_REFRESH_INTERVAL)
+    }
+
+    pub(crate) fn next_loop_deadline(&self, now: Instant, needs_render: bool) -> Option<Instant> {
+        self.next_loop_deadline_with_resize_poll(now, needs_render, true, true)
+    }
+
+    pub(crate) fn next_headless_loop_deadline_with_git_refresh(
+        &self,
+        now: Instant,
+        needs_render: bool,
+        include_git_refresh: bool,
+    ) -> Option<Instant> {
+        self.next_loop_deadline_with_resize_poll(now, needs_render, false, include_git_refresh)
+    }
+
+    fn next_loop_deadline_with_resize_poll(
+        &self,
+        now: Instant,
+        needs_render: bool,
+        include_resize_poll: bool,
+        include_git_refresh: bool,
+    ) -> Option<Instant> {
+        let render_deadline = if needs_render {
+            self.last_render_at
+                .map(|last_render_at| last_render_at + MIN_RENDER_INTERVAL)
+                .filter(|deadline| *deadline > now)
+        } else {
+            None
+        };
+
+        [
+            include_resize_poll.then_some(self.next_resize_poll),
+            self.config_diagnostic_deadline,
+            self.toast_deadline,
+            self.copy_feedback_deadline,
+            self.next_animation_tick,
+            self.commander_frame_deadline,
+            include_git_refresh
+                .then(|| self.git_refresh_deadline())
+                .flatten(),
+            // Gated with git refresh: both only run while an app client is
+            // attached, so a clientless headless server stays asleep.
+            include_git_refresh
+                .then(|| self.agent_model_refresh_deadline())
+                .flatten(),
+            include_git_refresh.then_some(self.last_player_poll + PLAYER_POLL_INTERVAL),
+            include_git_refresh
+                .then(|| {
+                    [
+                        self.board_watcher.deadline(),
+                        self.tasks_watcher.deadline(),
+                        self.recent_files_watcher.deadline(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                })
+                .flatten(),
+            include_git_refresh
+                .then(|| self.usage_refresh_deadline())
+                .flatten(),
+            include_git_refresh
+                .then_some(self.usage_redraw_deadline)
+                .flatten(),
+            self.next_auto_update_check,
+            self.agent_metadata_deadline,
+            self.state.next_pending_agent_notification_deadline(),
+            self.pending_agent_resume_deadline,
+            self.agent_restart_deadline(),
+            self.overseer_deadline(),
+            self.allowance_guard_deadline(),
+            self.session_save_deadline,
+            self.selection_autoscroll_deadline,
+            self.selection_highlight_clear_deadline,
+            render_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn workspace_git_refresh_items(&self) -> Vec<WorkspaceGitRefreshItem> {
+        let mut items = Vec::new();
+        for ws in &self.state.workspaces {
+            if let Some(cwd) =
+                ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
+            {
+                let git_key = crate::workspace::git_status_cache_key(&cwd);
+                let cache_key = git_key.unwrap_or_else(|| cwd.clone());
+                items.push(WorkspaceGitRefreshItem {
+                    workspace_id: Some(ws.id.clone()),
+                    pane_id: None,
+                    resolved_identity_cwd: cwd,
+                    cache_key,
+                });
+            }
+
+            if let Some(tab) = ws.active_tab() {
+                for pane_id in tab.layout.pane_ids() {
+                    let Some(cwd) =
+                        tab.cwd_for_pane(pane_id, &self.state.terminals, &self.terminal_runtimes)
+                    else {
+                        continue;
+                    };
+                    let git_key = crate::workspace::git_status_cache_key(&cwd);
+                    let cache_key = git_key.unwrap_or_else(|| cwd.clone());
+                    items.push(WorkspaceGitRefreshItem {
+                        workspace_id: Some(ws.id.clone()),
+                        pane_id: Some(pane_id),
+                        resolved_identity_cwd: cwd,
+                        cache_key,
+                    });
+                }
+            }
+        }
+        // A set-down agent is still an agent working somewhere, and the table
+        // says where. It has no space to inherit a branch from, so it is asked
+        // for on its own.
+        for detached in &self.state.detached_agents {
+            let Some(cwd) = crate::app::state::detached_agent_cwd(
+                &detached.pane,
+                &self.state.terminals,
+                &self.terminal_runtimes,
+            ) else {
+                continue;
+            };
+            let git_key = crate::workspace::git_status_cache_key(&cwd);
+            let cache_key = git_key.unwrap_or_else(|| cwd.clone());
+            items.push(WorkspaceGitRefreshItem {
+                workspace_id: None,
+                pane_id: Some(detached.pane_id),
+                resolved_identity_cwd: cwd,
+                cache_key,
+            });
+        }
+        items
+    }
+
+    pub(crate) fn drain_internal_events(&mut self) -> bool {
+        self.drain_internal_events_up_to(super::APP_EVENT_DRAIN_LIMIT)
+    }
+
+    pub(crate) fn drain_all_internal_events(&mut self) -> bool {
+        let mut had_event = false;
+        while self.drain_internal_events_up_to(super::APP_EVENT_DRAIN_LIMIT) {
+            had_event = true;
+        }
+        had_event
+    }
+
+    fn drain_internal_events_up_to(&mut self, limit: usize) -> bool {
+        let mut had_event = false;
+        for _ in 0..limit {
+            let Ok(ev) = self.event_rx.try_recv() else {
+                break;
+            };
+            had_event = true;
+            self.handle_internal_event_with_prefix_sync(ev);
+        }
+        had_event
+    }
+}
+
+pub(crate) fn deduplicate_git_refresh_items(
+    items: Vec<WorkspaceGitRefreshItem>,
+    cache: &HashMap<std::path::PathBuf, GitStatusCacheEntry>,
+) -> Vec<WorkspaceGitRefreshJob> {
+    let mut indexes = HashMap::<std::path::PathBuf, usize>::new();
+    let mut jobs = Vec::<WorkspaceGitRefreshJob>::new();
+
+    for item in items {
+        let target = WorkspaceGitRefreshTarget {
+            workspace_id: item.workspace_id,
+            pane_id: item.pane_id,
+            resolved_identity_cwd: item.resolved_identity_cwd.clone(),
+        };
+        if let Some(&index) = indexes.get(&item.cache_key) {
+            jobs[index].targets.push(target);
+            continue;
+        }
+
+        let status_cwd = item.cache_key.clone();
+        let cached = cache.get(&item.cache_key).cloned();
+        indexes.insert(item.cache_key, jobs.len());
+        jobs.push(WorkspaceGitRefreshJob {
+            cache_key: status_cwd.clone(),
+            status_cwd,
+            cached,
+            targets: vec![target],
+        });
+    }
+
+    jobs
+}
+
+pub(crate) fn refresh_workspace_git_statuses_with_cache(
+    items: Vec<WorkspaceGitRefreshItem>,
+    cache: &HashMap<std::path::PathBuf, GitStatusCacheEntry>,
+) -> WorkspaceGitRefreshOutput {
+    let mut results = Vec::new();
+    let mut cache_updates = Vec::new();
+
+    for job in deduplicate_git_refresh_items(items, cache) {
+        let (snapshot, cache_entry) =
+            Workspace::git_status_snapshot_for_cwd_with_cache(&job.status_cwd, job.cached.as_ref());
+        if let Some(cache_entry) = cache_entry {
+            cache_updates.push((job.cache_key.clone(), cache_entry));
+        }
+        results.extend(job.targets.into_iter().map(move |target| {
+            snapshot.clone().into_workspace_status(
+                target.workspace_id,
+                target.pane_id,
+                target.resolved_identity_cwd,
+            )
+        }));
+    }
+
+    WorkspaceGitRefreshOutput {
+        results,
+        cache_updates,
+    }
+}
+
+#[cfg(test)]
+mod usage_refresh_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_new_finish_triggers_and_the_same_one_does_not() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t1 = t0 + Duration::from_secs(60);
+        // Working to done sets a new finish time: refresh.
+        assert!(usage_finish_triggers(None, Some(t0)));
+        assert!(usage_finish_triggers(Some(t0), Some(t1)));
+        // Done to done leaves the stamp where it was: nothing to do.
+        assert!(!usage_finish_triggers(Some(t0), Some(t0)));
+        assert!(!usage_finish_triggers(None, None));
+    }
+
+    #[test]
+    fn working_to_done_fires_once_and_done_to_done_does_not() {
+        let mut state = crate::app::AppState::test_new();
+        let id = crate::terminal::TerminalId::alloc();
+        let terminal =
+            crate::terminal::TerminalState::new(id.clone(), std::path::PathBuf::from("/tmp"));
+        state.terminals.insert(id.clone(), terminal);
+        let agent = Some(crate::detect::Agent::Claude);
+
+        state
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_detected_state(agent, AgentState::Working);
+        let working = latest_finish_stamp(&state);
+        assert_eq!(working, None);
+        assert!(!usage_finish_triggers(None, working));
+
+        // Working to done: a new finish time, so a refresh is due.
+        state
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_detected_state(agent, AgentState::Idle);
+        let done = latest_finish_stamp(&state);
+        assert!(done.is_some());
+        assert!(usage_finish_triggers(working, done));
+
+        // Done to done: the stamp does not move, so nothing fires.
+        state
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_detected_state(agent, AgentState::Idle);
+        let still_done = latest_finish_stamp(&state);
+        assert_eq!(still_done, done);
+        assert!(!usage_finish_triggers(done, still_done));
+    }
+
+    fn usage_test_app() -> crate::app::App {
+        crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        )
+    }
+
+    #[test]
+    fn a_turn_finished_during_a_refresh_leaves_the_next_one_due() {
+        let mut app = usage_test_app();
+        app.state.workspaces.push(Workspace::test_new("test"));
+        let now = Instant::now();
+        app.usage_refresh_in_flight = true;
+        app.last_usage_refresh = now;
+
+        // A turn finishes while the refresh is out.
+        app.mark_usage_refresh_due(now);
+        assert!(app.usage_refresh_due_after_in_flight);
+        assert_eq!(app.usage_refresh_deadline(), None, "in flight: no deadline");
+
+        // The answer lands: the request survives it.
+        app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+            snapshot: None,
+            finished: true,
+        });
+        assert!(!app.usage_refresh_in_flight);
+        assert!(!app.usage_refresh_due_after_in_flight);
+        let deadline = app.usage_refresh_deadline().expect("due again");
+        assert!(deadline <= Instant::now());
+    }
+
+    #[test]
+    fn usage_partial_updates_keep_the_job_guard_until_completion() {
+        let mut app = usage_test_app();
+        app.state.workspaces.push(Workspace::test_new("test"));
+        app.usage_refresh_in_flight = true;
+        app.mark_usage_refresh_due(Instant::now());
+        for taken_at in [1000, 1001] {
+            app.handle_internal_event(AppEvent::UsageRefreshed {
+                snapshot: Some(crate::usage::UsageSnapshot {
+                    version: 1,
+                    taken_at,
+                    providers: Vec::new(),
+                }),
+                finished: false,
+            });
+            assert!(app.usage_refresh_in_flight);
+            assert!(app.usage_refresh_due_after_in_flight);
+            assert_eq!(app.usage_refresh_deadline(), None);
+            assert_eq!(
+                app.state
+                    .usage_snapshot
+                    .as_ref()
+                    .expect("snapshot applied")
+                    .taken_at,
+                taken_at
+            );
+        }
+        app.handle_internal_event(AppEvent::UsageRefreshed {
+            snapshot: None,
+            finished: true,
+        });
+        assert!(!app.usage_refresh_in_flight);
+        assert!(!app.usage_refresh_due_after_in_flight);
+        assert!(app.usage_refresh_deadline().expect("queued refresh due") <= Instant::now());
+    }
+
+    #[test]
+    fn a_refresh_with_no_finish_during_it_waits_the_full_interval() {
+        let mut app = usage_test_app();
+        app.state.workspaces.push(Workspace::test_new("test"));
+        app.usage_refresh_in_flight = true;
+        app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+            snapshot: None,
+            finished: true,
+        });
+        let deadline = app.usage_refresh_deadline().expect("scheduled");
+        assert!(deadline > Instant::now() + USAGE_REFRESH_INTERVAL - Duration::from_secs(5));
+    }
+
+    #[test]
+    fn alerts_skip_windows_the_bar_calls_idle_or_login() {
+        use crate::usage::{
+            Provider, ProviderUsage, UsageProblem, UsageSnapshot, UsageWindow, WindowKind,
+        };
+        let win = |kind, resets_at| UsageWindow {
+            kind,
+            left_pct: Some(5),
+            resets_at,
+            note: None,
+            reset: false,
+        };
+        let usage = |provider, windows, problem| ProviderUsage {
+            extra_spend: None,
+            openrouter: None,
+            provider,
+            windows,
+            seen_at: Some(1_000),
+            source: "test".into(),
+            problem,
+        };
+        let snapshot = UsageSnapshot {
+            version: 1,
+            taken_at: 1_000,
+            providers: vec![
+                usage(
+                    Provider::Claude,
+                    vec![
+                        win(WindowKind::FiveHour, Some(900)),
+                        win(WindowKind::Weekly, Some(5_000)),
+                    ],
+                    None,
+                ),
+                usage(
+                    Provider::Cursor,
+                    vec![win(WindowKind::Monthly, Some(5_000))],
+                    Some(UsageProblem::LoginExpired),
+                ),
+                usage(
+                    Provider::Codex,
+                    vec![win(WindowKind::FiveHour, None)],
+                    Some(UsageProblem::NoLogin),
+                ),
+            ],
+        };
+        let all = vec![
+            (Provider::Claude, WindowKind::FiveHour),
+            (Provider::Claude, WindowKind::Weekly),
+            (Provider::Cursor, WindowKind::Monthly),
+            (Provider::Codex, WindowKind::FiveHour),
+        ];
+        // Past reset, expired login and no login are dropped; the live weekly stays.
+        assert_eq!(
+            alerts_worth_speaking(all.clone(), Some(&snapshot), 1_000),
+            vec![(Provider::Claude, WindowKind::Weekly)]
+        );
+        // With no reading to check, nothing is dropped.
+        assert_eq!(alerts_worth_speaking(all.clone(), None, 1_000), all);
+        // A window whose reset has not come yet is spoken.
+        assert_eq!(
+            alerts_worth_speaking(
+                vec![(Provider::Claude, WindowKind::FiveHour)],
+                Some(&snapshot),
+                800
+            ),
+            vec![(Provider::Claude, WindowKind::FiveHour)]
+        );
+    }
+
+    #[test]
+    fn alerts_obey_the_config_and_speak_zero() {
+        assert!(usage_alerts_enabled(true, None));
+        assert!(usage_alerts_enabled(true, Some("1")));
+        assert!(!usage_alerts_enabled(true, Some("0")));
+        assert!(!usage_alerts_enabled(false, None));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state;
+    use crate::workspace::Workspace;
+    use std::path::PathBuf;
+
+    fn test_app_with_pane() -> (super::super::App, crate::layout::PaneId) {
+        let mut app = super::super::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces.push(ws);
+        app.state.active = Some(0);
+        app.state.view.pane_infos.push(crate::layout::PaneInfo {
+            id: pane_id,
+            rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+            scrollbar_rect: None,
+            is_focused: true,
+            exposed: crate::layout::ExposedSides::all(),
+        });
+        (app, pane_id)
+    }
+
+    #[test]
+    fn git_refresh_deduplicates_workspaces_with_same_cache_key() {
+        let repo =
+            std::env::temp_dir().join(format!("herdr-git-refresh-dedupe-{}", std::process::id()));
+        let nested = repo.join("nested");
+        let other = repo.join("other");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        std::fs::create_dir_all(&other).expect("create other dir");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .arg("init")
+            .output()
+            .expect("run git init");
+
+        let output = refresh_workspace_git_statuses_with_cache(
+            vec![
+                WorkspaceGitRefreshItem {
+                    workspace_id: Some("one".into()),
+                    pane_id: None,
+                    resolved_identity_cwd: nested.clone(),
+                    cache_key: repo.clone(),
+                },
+                WorkspaceGitRefreshItem {
+                    workspace_id: Some("two".into()),
+                    pane_id: None,
+                    resolved_identity_cwd: other.clone(),
+                    cache_key: repo.clone(),
+                },
+            ],
+            &HashMap::new(),
+        );
+
+        assert_eq!(output.cache_updates.len(), 1);
+        assert_eq!(output.cache_updates[0].0, repo);
+        assert_eq!(output.results.len(), 2);
+        assert_eq!(output.results[0].workspace_id.as_deref(), Some("one"));
+        assert_eq!(
+            output.results[0].resolved_identity_cwd,
+            PathBuf::from(&nested)
+        );
+        assert_eq!(output.results[1].workspace_id.as_deref(), Some("two"));
+        assert_eq!(
+            output.results[1].resolved_identity_cwd,
+            PathBuf::from(&other)
+        );
+
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn git_refresh_items_use_cwd_cache_key_for_non_git_cwd() {
+        let mut app = super::super::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let cwd = std::env::temp_dir().join(format!("herdr-non-git-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).expect("create temp cwd");
+        let mut ws = Workspace::test_new("test");
+        ws.identity_cwd = cwd.clone();
+        ws.tabs.clear();
+        app.state.workspaces.push(ws);
+
+        let items = app.workspace_git_refresh_items();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].cache_key, cwd);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn headless_deadline_can_suppress_git_refresh_timer() {
+        let mut app = super::super::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces.push(Workspace::test_new("test"));
+        let now = Instant::now();
+        app.last_git_remote_status_refresh = now - super::super::GIT_REMOTE_STATUS_REFRESH_INTERVAL;
+        app.last_player_poll = now;
+        // The allowance refresh is not due, so only the git timer is in play.
+        app.last_usage_refresh = now;
+
+        assert_eq!(
+            app.next_headless_loop_deadline_with_git_refresh(now, false, false),
+            None
+        );
+        assert_eq!(
+            app.next_headless_loop_deadline_with_git_refresh(now, false, true),
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn git_refresh_due_request_survives_in_flight_refresh() {
+        let mut app = super::super::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let now = Instant::now();
+        app.git_refresh_in_flight = true;
+
+        app.mark_git_status_refresh_due(now);
+        assert!(app.git_refresh_due_after_in_flight);
+
+        app.handle_internal_event(crate::events::AppEvent::GitStatusRefreshed {
+            results: Vec::new(),
+            cache_updates: Vec::new(),
+        });
+
+        assert!(!app.git_refresh_in_flight);
+        assert!(!app.git_refresh_due_after_in_flight);
+        assert_eq!(app.git_refresh_deadline(), None);
+
+        app.state.workspaces.push(Workspace::test_new("test"));
+        let deadline = app
+            .git_refresh_deadline()
+            .expect("refresh should be due once a workspace exists");
+        assert!(deadline <= Instant::now());
+    }
+
+    #[test]
+    fn tick_selection_autoscroll_stops_when_metrics_unavailable() {
+        // Without a runtime, pane_scroll_metrics returns None.
+        // Fail-closed: stop autoscroll instead of rescheduling forever.
+        let (mut app, pane_id) = test_app_with_pane();
+        let now = Instant::now();
+        let mut sel = crate::selection::Selection::anchor(pane_id, 0, 0, None);
+        // Drag to a different cell so it becomes Dragging
+        sel.drag(5, 5, ratatui::layout::Rect::new(0, 0, 80, 24), None);
+        app.state.selection = Some(sel);
+        app.state.selection_autoscroll = Some(state::SelectionAutoscroll {
+            direction: state::SelectionAutoscrollDirection::Down,
+            last_mouse_screen_col: 5,
+            last_mouse_screen_row: 23,
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+        });
+        app.selection_autoscroll_deadline = Some(now);
+        app.tick_selection_autoscroll(now);
+        // Should stop because no runtime metrics available
+        assert!(app.state.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_deadline.is_none());
+    }
+
+    #[test]
+    fn tick_selection_autoscroll_stops_when_selection_done() {
+        let (mut app, pane_id) = test_app_with_pane();
+        let now = Instant::now();
+        // Create a selection that is already finished (not in progress)
+        let mut sel = crate::selection::Selection::anchor(pane_id, 0, 0, None);
+        // Drag to a different cell so it becomes visible, then finish
+        sel.drag(5, 5, ratatui::layout::Rect::new(0, 0, 80, 24), None);
+        sel.finish(); // now it's Done, not in progress
+        app.state.selection = Some(sel);
+        app.state.selection_autoscroll = Some(state::SelectionAutoscroll {
+            direction: state::SelectionAutoscrollDirection::Down,
+            last_mouse_screen_col: 0,
+            last_mouse_screen_row: 23,
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+        });
+        app.selection_autoscroll_deadline = Some(now);
+        app.tick_selection_autoscroll(now);
+        assert!(app.state.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_deadline.is_none());
+    }
+
+    #[test]
+    fn tick_selection_autoscroll_stops_when_selection_cleared() {
+        let (mut app, _pane_id) = test_app_with_pane();
+        let now = Instant::now();
+        app.state.selection = None;
+        app.state.selection_autoscroll = Some(state::SelectionAutoscroll {
+            direction: state::SelectionAutoscrollDirection::Down,
+            last_mouse_screen_col: 0,
+            last_mouse_screen_row: 23,
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+        });
+        app.selection_autoscroll_deadline = Some(now);
+        app.tick_selection_autoscroll(now);
+        assert!(app.state.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_deadline.is_none());
+    }
+
+    #[test]
+    fn tick_selection_autoscroll_stops_when_selection_anchored() {
+        // Anchored (click, no drag) should not keep the timer running.
+        let (mut app, pane_id) = test_app_with_pane();
+        let now = Instant::now();
+        app.state.selection = Some(crate::selection::Selection::anchor(pane_id, 0, 0, None));
+        app.state.selection_autoscroll = Some(state::SelectionAutoscroll {
+            direction: state::SelectionAutoscrollDirection::Down,
+            last_mouse_screen_col: 0,
+            last_mouse_screen_row: 23,
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+        });
+        app.selection_autoscroll_deadline = Some(now);
+        app.tick_selection_autoscroll(now);
+        assert!(app.state.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_deadline.is_none());
+    }
+
+    /// Creates an app with a real TerminalRuntime (no PTY) so scroll_metrics
+    /// returns meaningful data. Uses test_with_scrollback_bytes.
+    fn test_app_with_runtime(
+        cols: u16,
+        rows: u16,
+        bytes: &[u8],
+    ) -> (super::super::App, crate::layout::PaneId) {
+        let mut app = super::super::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let runtime =
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(cols, rows, 0, bytes);
+        ws.tabs[0].runtimes.insert(pane_id, runtime);
+        app.state.workspaces.push(ws);
+        app.state.active = Some(0);
+        app.state.view.pane_infos.push(crate::layout::PaneInfo {
+            id: pane_id,
+            rect: ratatui::layout::Rect::new(0, 0, cols, rows),
+            inner_rect: ratatui::layout::Rect::new(0, 0, cols, rows),
+            scrollbar_rect: None,
+            is_focused: true,
+            exposed: crate::layout::ExposedSides::all(),
+        });
+        (app, pane_id)
+    }
+
+    #[tokio::test]
+    async fn tick_selection_autoscroll_stops_at_scrollback_top() {
+        // Create a runtime with no scrollback content — we're already at
+        // the top (offset_from_bottom == max_offset_from_bottom).
+        let (mut app, pane_id) = test_app_with_runtime(80, 24, &[]);
+        let now = Instant::now();
+        let mut sel = crate::selection::Selection::anchor(pane_id, 5, 5, None);
+        sel.drag(0, 0, ratatui::layout::Rect::new(0, 0, 80, 24), None);
+        app.state.selection = Some(sel);
+        app.state.selection_autoscroll = Some(state::SelectionAutoscroll {
+            direction: state::SelectionAutoscrollDirection::Up,
+            last_mouse_screen_col: 0,
+            last_mouse_screen_row: 0,
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+        });
+        app.selection_autoscroll_deadline = Some(now);
+        app.tick_selection_autoscroll(now);
+        // At scrollback top, can't scroll further up — should stop
+        assert!(app.state.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn tick_selection_autoscroll_stops_at_scrollback_bottom() {
+        // Create a runtime with no scrollback content — we're already at
+        // the bottom (offset_from_bottom == 0).
+        let (mut app, pane_id) = test_app_with_runtime(80, 24, &[]);
+        let now = Instant::now();
+        let mut sel = crate::selection::Selection::anchor(pane_id, 0, 0, None);
+        sel.drag(5, 5, ratatui::layout::Rect::new(0, 0, 80, 24), None);
+        app.state.selection = Some(sel);
+        app.state.selection_autoscroll = Some(state::SelectionAutoscroll {
+            direction: state::SelectionAutoscrollDirection::Down,
+            last_mouse_screen_col: 5,
+            last_mouse_screen_row: 23,
+            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
+        });
+        app.selection_autoscroll_deadline = Some(now);
+        app.tick_selection_autoscroll(now);
+        // At scrollback bottom, can't scroll further down — should stop
+        assert!(app.state.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_input_batch_does_not_start_pending_agent_resume_before_render() {
+        let (mut app, pane_id) = test_app_with_pane();
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .cloned()
+            .expect("test pane should have a terminal");
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("test terminal should exist")
+            .pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+            dedupe_key: "herdr:codex\0codex\0Id\0codex-session".into(),
+        });
+
+        assert!(
+            app.handle_raw_input_batch(crate::raw_input::RawInputEvent::HostDefaultColor {
+                kind: crate::terminal_theme::DefaultColorKind::Foreground,
+                color: crate::terminal_theme::RgbColor {
+                    r: 220,
+                    g: 220,
+                    b: 220,
+                },
+            })
+            .await
+        );
+        assert!(
+            app.terminal_runtimes.get(&terminal_id).is_none(),
+            "raw input can mutate active geometry; pending resumes must wait for render to refresh pane_infos"
+        );
+        assert!(app
+            .state
+            .terminals
+            .get(&terminal_id)
+            .expect("test terminal should still exist")
+            .pending_agent_resume_plan
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_do_not_start_pending_agent_resume_when_geometry_dirty() {
+        let (mut app, pane_id) = test_app_with_pane();
+        app.state.ensure_test_terminals();
+        app.state.host_terminal_theme = crate::terminal_theme::TerminalTheme {
+            foreground: Some(crate::terminal_theme::RgbColor {
+                r: 220,
+                g: 220,
+                b: 220,
+            }),
+            background: Some(crate::terminal_theme::RgbColor {
+                r: 20,
+                g: 20,
+                b: 20,
+            }),
+        };
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .cloned()
+            .expect("test pane should have a terminal");
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("test terminal should exist")
+            .pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+            dedupe_key: "herdr:codex\0codex\0Id\0codex-session".into(),
+        });
+        let now = Instant::now();
+        // App::new stamps last_player_poll in the past so the first real tick
+        // fetches immediately. That poll returns true when an earlier test left
+        // a non-default snapshot, which is not what this test is checking.
+        app.last_player_poll = now;
+        app.pending_agent_resume_deadline = Some(now - Duration::from_millis(1));
+
+        assert!(!app.handle_scheduled_tasks(now, true));
+        assert!(app.terminal_runtimes.get(&terminal_id).is_none());
+        assert!(app
+            .state
+            .terminals
+            .get(&terminal_id)
+            .expect("test terminal should still exist")
+            .pending_agent_resume_plan
+            .is_some());
+        assert!(app.pending_agent_resume_deadline.is_none());
+    }
+
+    #[test]
+    fn player_poll_redraws_when_playlist_title_changes_while_paused() {
+        let _guard = crate::ui::player::lock_test_player();
+        let (mut app, _pane_id) = test_app_with_pane();
+        crate::ui::player::set_test_snapshot(crate::ui::player::PlayerSnapshot::Offline);
+        app.last_player_snapshot = crate::ui::player::PlayerSnapshot::Offline;
+        crate::ui::player::set_test_playlist(crate::ui::player::PlaylistSnapshot {
+            items: vec![crate::ui::player::PlaylistItem {
+                title: "watch?v=abc".into(),
+                url: "https://www.youtube.com/watch?v=abc".into(),
+            }],
+            index: None,
+        });
+        app.last_player_playlist = crate::ui::player::current_playlist();
+        let now = Instant::now();
+        app.last_player_poll = now - PLAYER_POLL_INTERVAL;
+        assert!(
+            !app.poll_player_if_due(now),
+            "unchanged playlist and snapshot must not force a redraw"
+        );
+
+        crate::ui::player::set_test_playlist(crate::ui::player::PlaylistSnapshot {
+            items: vec![crate::ui::player::PlaylistItem {
+                title: "Crystal Quest".into(),
+                url: "https://www.youtube.com/watch?v=abc".into(),
+            }],
+            index: None,
+        });
+        app.last_player_poll = now - PLAYER_POLL_INTERVAL;
+        assert!(
+            app.poll_player_if_due(now),
+            "a title arriving while paused must dirty the player poll"
+        );
+    }
+
+    fn push_detached_agent(app: &mut super::super::App, agent_state: AgentState, seen: bool) {
+        let terminal_id = crate::terminal::TerminalId::alloc();
+        let mut terminal =
+            crate::terminal::TerminalState::new(terminal_id.clone(), PathBuf::from("/tmp"));
+        terminal.state = agent_state;
+        app.state.terminals.insert(terminal_id.clone(), terminal);
+        let mut pane = crate::pane::PaneState::new(terminal_id);
+        pane.seen = seen;
+        app.state.detached_agents.push(state::DetachedAgent {
+            pane_id: crate::layout::PaneId::alloc(),
+            pane,
+        });
+    }
+
+    #[test]
+    fn working_detached_agent_keeps_the_animation_timer_running() {
+        let (mut app, _pane_id) = test_app_with_pane();
+        app.state.workspaces.clear();
+        app.state.active = None;
+        push_detached_agent(&mut app, AgentState::Working, true);
+
+        app.sync_animation_timer(Instant::now());
+
+        assert!(app.next_animation_tick.is_some());
+    }
+
+    #[test]
+    fn pending_completion_keeps_animation_ticking_until_acknowledged() {
+        let (mut app, pane_id) = test_app_with_pane();
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.state.terminals.get_mut(&terminal_id).unwrap().state = AgentState::Idle;
+        app.state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .seen = false;
+        let now = Instant::now();
+        app.sync_animation_timer(now);
+        assert!(app.next_animation_tick.is_none());
+        app.state.pane_header.finished_blink = true;
+        app.sync_animation_timer(now);
+        assert_eq!(app.next_animation_tick, Some(now + ANIMATION_INTERVAL));
+        app.state.pane_header.finished_blink = false;
+        app.sync_animation_timer(now);
+        assert!(app.next_animation_tick.is_none());
+        app.state.pane_header.finished_blink = true;
+        assert!(app.state.toggle_agent_completion_acknowledgement(pane_id));
+        app.sync_animation_timer(now);
+        assert!(app.next_animation_tick.is_none());
+    }
+
+    #[test]
+    fn pending_detached_completion_keeps_animation_ticking() {
+        let (mut app, _) = test_app_with_pane();
+        app.state.workspaces.clear();
+        app.state.active = None;
+        push_detached_agent(&mut app, AgentState::Idle, false);
+        let now = Instant::now();
+        app.sync_headless_animation_timer(now);
+        assert!(app.next_animation_tick.is_none());
+        app.state.pane_header.finished_blink = true;
+        app.sync_headless_animation_timer(now);
+        assert_eq!(
+            app.next_animation_tick,
+            Some(now + crate::app::HEADLESS_ANIMATION_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn finished_blink_off_stops_working_spinner_and_keeps_only_duration_updates() {
+        let (mut app, pane_id) = test_app_with_pane();
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let now = Instant::now();
+        app.state.terminals.get_mut(&terminal_id).unwrap().state = AgentState::Working;
+        app.sync_animation_timer(now);
+        assert!(app.agent_panel_has_animation());
+        app.state.terminals.get_mut(&terminal_id).unwrap().state = AgentState::Idle;
+        app.state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .seen = false;
+        app.sync_animation_timer(now);
+        assert!(!app.agent_panel_has_animation());
+        assert!(app.next_animation_tick.is_none());
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .agent_last_finished_at = Some(std::time::SystemTime::now());
+        app.sync_animation_timer(now);
+        assert_eq!(app.next_animation_tick, Some(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn quiet_detached_agent_leaves_the_animation_timer_off() {
+        let (mut app, _pane_id) = test_app_with_pane();
+        app.state.workspaces.clear();
+        app.state.active = None;
+        push_detached_agent(&mut app, AgentState::Idle, true);
+
+        app.sync_animation_timer(Instant::now());
+
+        assert!(app.next_animation_tick.is_none());
+    }
+
+    #[tokio::test]
+    async fn alert_pane_ping_reaches_a_named_pane_and_skips_a_missing_one() {
+        let mut app = super::super::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let mut ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let (runtime, mut sent) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        ws.tabs[0].runtimes.insert(pane_id, runtime);
+        app.state.workspaces.push(ws);
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .unwrap()
+            .clone();
+        let name = crate::pane_names::assigned_names(&app.state.terminals)
+            .remove(&terminal_id)
+            .unwrap();
+        let line = "GPT five hour allowance has reset";
+        app.ping_alert_pane(line);
+        assert!(sent.try_recv().is_err());
+        app.state.usage_config.alert_pane = "NoSuchPane".into();
+        app.ping_alert_pane(line);
+        assert!(sent.try_recv().is_err());
+        app.state.usage_config.alert_pane = name;
+        app.ping_alert_pane(line);
+        assert_eq!(
+            sent.try_recv().expect("named pane"),
+            bytes::Bytes::from(format!("{line}\n"))
+        );
+    }
+    #[test]
+    fn task_marked_run_without_a_working_pane_does_not_drive_animation() {
+        let (mut app, _) = test_app_with_pane();
+        app.state.tasks.configured = true;
+        app.state.tasks.tasks = Some(crate::tasks::Tasks {
+            rows: vec![crate::tasks::Row::new(
+                crate::tasks::Mark::Run,
+                "work",
+                "owner",
+            )],
+        });
+        app.state.view.tasks_rect = ratatui::layout::Rect::new(100, 0, 26, 20);
+        app.sync_animation_timer(Instant::now());
+        assert!(app.next_animation_tick.is_none());
+        app.state.tasks_collapsed = true;
+        app.state.view.tasks_rect.width = 14;
+        app.sync_animation_timer(Instant::now());
+        assert!(app.next_animation_tick.is_none());
+    }
+}
