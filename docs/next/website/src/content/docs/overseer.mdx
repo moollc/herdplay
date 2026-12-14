@@ -18,6 +18,27 @@ A space can override the setting from its menu: right click the space and choose
 
 A space overseer is told about its own space only. The chief is told about every space that has no overseer of its own, about agents that are set down, and about the space overseers themselves, so it always knows when one is stopped.
 
+## Overseer Model Routing and Self-Refresh
+
+Keep a local routing note with a `last_research_date`, the models and reasoning
+effort tiers available to the workspace, and the evidence behind each routing
+choice. Record the benchmark date, version, and test setup when available.
+Use current sources such as [BenchLM.ai](https://benchlm.ai/coding),
+[CursorBench](https://cursor.com/cursorbench), and
+[SWE-bench](https://www.swebench.com/). Keep model rankings out of permanent
+routing rules because model versions and benchmark results change.
+
+Request a review of the benchmarks and team assessment when the note is stale
+(for example, over 30 days old) or when a model or reasoning effort tier joins
+the workspace roster. Update `last_research_date` after reviewing the evidence.
+
+Use existing local team runs to compare results by task type, model, and
+effort tier. Record which runs passed on the first attempt, which needed
+rework, and the observed cost or quota use. Use those outcomes to assess
+team member performance and refine workflows. Propose routing changes with
+the supporting evidence and review the outcomes again after approved changes.
+Apply routing changes only after review and approval.
+
 ## Talking between overseers
 
 A space overseer can send one line up to the chief. The chief can send one line to a space overseer. Nothing else is allowed: a space overseer cannot reach another space's panes, and no other pane can use these commands.

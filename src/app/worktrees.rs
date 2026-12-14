@@ -1031,7 +1031,7 @@ mod tests {
     fn create_committed_repo(name: &str) -> std::path::PathBuf {
         let repo = unique_temp_path(name);
         std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "--quiet"]);
+        run_git(&repo, &["init", "--quiet", "--template="]);
         run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
         run_git(&repo, &["config", "user.name", "Herdr Test"]);
         std::fs::write(repo.join("README.md"), "test\n").unwrap();

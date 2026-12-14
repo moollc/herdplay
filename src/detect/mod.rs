@@ -349,6 +349,215 @@ fn has_confirmation_prompt(lower_content: &str) -> bool {
     false
 }
 
+/// Check for live CLI yes/no prompts and approval choice dialogs at the
+/// bottom of the screen, avoiding prose or scrollback false positives.
+pub(super) fn has_live_yes_no_prompt(content: &str) -> bool {
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let active = peel_dialog_chrome_tail(&lines);
+    let Some(&last) = active.last() else {
+        return false;
+    };
+
+    ends_with_yes_no_token(last) || is_yes_no_choice_dialog(active)
+}
+
+fn peel_dialog_chrome_tail<'a>(mut lines: &'a [&'a str]) -> &'a [&'a str] {
+    for _ in 0..2 {
+        let Some(&last) = lines.last() else {
+            break;
+        };
+        if is_dialog_border_or_footer_line(last) {
+            lines = &lines[..lines.len() - 1];
+        } else {
+            break;
+        }
+    }
+    lines
+}
+
+fn is_dialog_border_or_footer_line(line: &str) -> bool {
+    if line.chars().all(|c| {
+        matches!(
+            c,
+            '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '└' | '┘' | '│' | '┃' | ' '
+        )
+    }) {
+        return true;
+    }
+    let inner = strip_box_sides(line).to_ascii_lowercase();
+    matches!(
+        inner.as_str(),
+        "esc to cancel" | "ctrl+c to cancel" | "esc to dismiss" | "esc to close"
+    ) || (inner.contains("esc to cancel")
+        && (inner.contains("to navigate")
+            || inner.contains("to select")
+            || inner.contains("to confirm")
+            || inner.contains("to submit")))
+        || inner == "press enter to confirm or esc to cancel"
+}
+
+fn strip_box_sides(line: &str) -> &str {
+    line.trim()
+        .trim_matches(|c: char| matches!(c, '│' | '┃'))
+        .trim()
+}
+
+fn ends_with_yes_no_token(line: &str) -> bool {
+    let inner = strip_box_sides(line);
+    if inner.is_empty()
+        || inner.starts_with("//")
+        || inner.starts_with("# ")
+        || inner.starts_with('`')
+        || inner.starts_with("- ")
+        || inner.starts_with("* ")
+        || inner.starts_with("› ")
+        || inner.starts_with("❯ ")
+        || inner.starts_with("> ")
+    {
+        return false;
+    }
+
+    let candidate = inner.trim_end_matches(|c: char| c.is_whitespace() || c == ':' || c == '?');
+    let lower = candidate.to_ascii_lowercase();
+    ["[y/n]", "(y/n)", "[yes/no]", "(yes/no)"]
+        .iter()
+        .any(|token| {
+            lower.strip_suffix(token).is_some_and(|prefix| {
+                prefix.is_empty()
+                    || prefix.chars().last().is_some_and(|c| {
+                        c.is_whitespace() || matches!(c, '?' | ':' | '│' | '┃' | '(' | '[' | '-')
+                    })
+            })
+        })
+}
+
+fn is_yes_no_choice_dialog(active: &[&str]) -> bool {
+    let Some(&last) = active.last() else {
+        return false;
+    };
+    let normalized_last = normalize_choice_line(last);
+    if matches!(
+        normalized_last.as_str(),
+        "yes / no"
+            | "yes/no"
+            | "(yes / no)"
+            | "(yes/no)"
+            | "[yes / no]"
+            | "[yes/no]"
+            | "[yes] [no]"
+            | "[yes] / [no]"
+            | "yes | no"
+            | "yes │ no"
+    ) {
+        return true;
+    }
+
+    let trimmed_last = strip_box_sides(last)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == ':' || c == '?')
+        .to_ascii_lowercase();
+    if [
+        "yes / no",
+        "(yes / no)",
+        "[yes / no]",
+        "yes/no",
+        "(yes/no)",
+        "[yes/no]",
+    ]
+    .iter()
+    .any(|suffix| {
+        trimmed_last.strip_suffix(suffix).is_some_and(|prefix| {
+            !prefix.is_empty()
+                && prefix.chars().last().is_some_and(char::is_whitespace)
+                && (has_question_or_approval_context(&[last])
+                    || has_question_or_approval_context(&active[..active.len() - 1]))
+        })
+    }) {
+        return true;
+    }
+
+    if active.len() >= 2 {
+        let prev = active[active.len() - 2];
+        if is_yes_option_line(prev) && is_no_option_line(last) {
+            let context_start = active.len().saturating_sub(8);
+            return has_question_or_approval_context(&active[context_start..active.len() - 2]);
+        }
+    }
+
+    false
+}
+
+fn normalize_choice_line(line: &str) -> String {
+    strip_box_sides(line)
+        .trim_start_matches(['❯', '▸', '>'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn has_question_or_approval_context(lines: &[&str]) -> bool {
+    lines.iter().rev().take(6).any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains('?')
+            || lower.contains("allow")
+            || lower.contains("approve")
+            || lower.contains("confirm")
+            || lower.contains("proceed")
+            || lower.contains("do you want to")
+            || lower.contains("would you like to")
+            || lower.contains("permission")
+            || lower.contains("waiting for")
+            || lower.contains("trust")
+    })
+}
+
+fn is_yes_option_line(line: &str) -> bool {
+    let norm = normalize_choice_line(line);
+    matches!(
+        norm.as_str(),
+        "yes"
+            | "1. yes"
+            | "[1] yes"
+            | "[y] yes"
+            | "yes (y)"
+            | "1. yes (y)"
+            | "yes (enter)"
+            | "yes, proceed"
+            | "1. yes, proceed"
+            | "yes, proceed (y)"
+            | "1. yes, proceed (y)"
+            | "yes, allow"
+            | "1. yes, allow"
+            | "[y] approve"
+    ) || norm.starts_with("1. yes,")
+        || norm.starts_with("yes, allow")
+}
+
+fn is_no_option_line(line: &str) -> bool {
+    let norm = normalize_choice_line(line);
+    matches!(
+        norm.as_str(),
+        "no" | "2. no"
+            | "[2] no"
+            | "[n] no"
+            | "no (n)"
+            | "2. no (n)"
+            | "no (esc)"
+            | "2. no (esc)"
+            | "no, cancel"
+            | "2. no, cancel"
+            | "no, deny"
+            | "2. no, deny"
+            | "[n] deny"
+    ) || norm.starts_with("2. no,")
+        || norm.starts_with("3. no,")
+        || norm.starts_with("no, and tell ")
+}
+
 /// Check for "❯" followed by numbered options like "1."
 fn has_selection_prompt(content: &str) -> bool {
     for line in content.lines() {
@@ -998,28 +1207,69 @@ mod tests {
     }
 
     fn hermes_installer_capture() -> crate::platform::ForegroundJob {
-        hermes_installer_capture_from(include_str!(
-            "../../tests/fixtures/hermes-installer-process-info-4910.json"
-        ))
+        let code = r#"import os, re, sys
+os.environ.pop('PYTHONHOME', None)
+os.environ.pop('PYTHONPATH', None)
+sys.path.insert(0, '/opt/hermes/hermes-agent')
+if sys.argv[1:2] == ['--print-runtime-command']: sys.dont_write_bytecode = True
+from hermes_constants import get_default_hermes_root
+os.environ['HERMES_HOME'] = os.environ.get('HERMES_HOME') or str(get_default_hermes_root())
+if sys.argv[1:2] == ['--print-runtime-command']:
+    from pathlib import Path
+    from hermes_cli._launchers import print_runtime_command
+    print_runtime_command(Path('/opt/hermes/hermes-agent'), sys.argv[2:])
+    sys.exit(0)
+import hermes_bootstrap
+if sys.argv[1:2] == ['--run-module']:
+    import runpy
+    if len(sys.argv) < 3: sys.exit('hermes: --run-module needs a module')
+    module = sys.argv.pop(2)
+    del sys.argv[1]
+    runpy.run_module(module, run_name='__main__', alter_sys=True)
+    sys.exit(0)
+from hermes_cli.main import main
+sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0])
+sys.exit(main())
+"#;
+        let python = "/opt/hermes/bin/python3";
+        crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![
+                foreground_process(125, "python3", &[python, "-m", "tui_gateway.entry"]),
+                foreground_process(
+                    124,
+                    "node",
+                    &["node", "/opt/hermes/hermes-agent/ui-tui/dist/entry.js"],
+                ),
+                foreground_process(
+                    123,
+                    "python3",
+                    &[python, "-I", "-c", code, "--resume", "session"],
+                ),
+            ],
+        }
     }
 
-    fn hermes_installer_capture_from(capture: &str) -> crate::platform::ForegroundJob {
-        let capture: serde_json::Value = serde_json::from_str(capture).unwrap();
-        let info = &capture["result"]["process_info"];
+    fn expanded_hermes_installer() -> crate::platform::ForegroundJob {
+        let code = r#"import os, re, sys
+import contextlib, hashlib, io, pathlib, shutil, subprocess
+os.environ.pop('PYTHONHOME', None)
+os.environ.pop('PYTHONPATH', None)
+sys.path.insert(0, '/opt/hermes/hermes-agent')
+if sys.argv[1:2] == ['--print-runtime-command']:
+    sys.exit(0)
+import hermes_bootstrap
+from hermes_cli.main import main
+sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0])
+sys.exit(main())
+"#;
         crate::platform::ForegroundJob {
-            process_group_id: info["foreground_process_group_id"].as_u64().unwrap() as u32,
-            processes: info["foreground_processes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|process| crate::platform::ForegroundProcess {
-                    pid: process["pid"].as_u64().unwrap() as u32,
-                    name: process["name"].as_str().unwrap().to_string(),
-                    argv0: Some(process["argv0"].as_str().unwrap().to_string()),
-                    argv: Some(serde_json::from_value(process["argv"].clone()).unwrap()),
-                    cmdline: Some(process["cmdline"].as_str().unwrap().to_string()),
-                })
-                .collect(),
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "python3",
+                &["python3", "-I", "-c", code],
+            )],
         }
     }
 
@@ -1041,9 +1291,7 @@ mod tests {
 
     #[test]
     fn identify_agent_in_job_detects_newer_hermes_installer_capture() {
-        let mut job = hermes_installer_capture_from(include_str!(
-            "../../tests/fixtures/hermes-installer-process-info-5068.json"
-        ));
+        let mut job = expanded_hermes_installer();
         assert_eq!(
             identify_agent_in_job(&job),
             Some((Agent::Hermes, "hermes".to_string()))
@@ -1052,7 +1300,7 @@ mod tests {
         let argv = process.argv.as_mut().unwrap();
         argv[3] = argv[3]
             .replace(
-                "/Users/username/.hermes/hermes-agent",
+                "/opt/hermes/hermes-agent",
                 "/opt/another install/hermes-agent",
             )
             .replace(
@@ -1069,9 +1317,7 @@ mod tests {
 
     #[test]
     fn newer_hermes_installer_rejects_non_entry_source_and_helper_modes() {
-        let job = hermes_installer_capture_from(include_str!(
-            "../../tests/fixtures/hermes-installer-process-info-5068.json"
-        ));
+        let job = expanded_hermes_installer();
         let mut argv = job.processes.last().unwrap().argv.clone().unwrap();
         let original = argv[3].clone();
         for code in [
@@ -1084,8 +1330,8 @@ mod tests {
             ),
             original.replace("sys.exit(main())", "sys.exit(0)"),
             original.replace("import hermes_bootstrap", "import unrelated_bootstrap"),
-            original.replace("/Users/username", r"/Users/has\escape"),
-            original.replace("/Users/username", "/Users/has'quote"),
+            original.replace("/opt/hermes", r"/opt/has\escape"),
+            original.replace("/opt/hermes", "/opt/has'quote"),
         ] {
             argv[3] = code;
             assert_eq!(hermes_installer_agent_name(&argv), None);
@@ -1106,7 +1352,7 @@ mod tests {
         let job = hermes_installer_capture();
         let mut argv = job.processes.last().unwrap().argv.clone().unwrap();
         argv[3] = argv[3].replace(
-            "/Users/REDACTED/.hermes/hermes-agent",
+            "/opt/hermes/hermes-agent",
             "/opt/another install/hermes-agent",
         );
         assert_eq!(hermes_installer_agent_name(&argv), Some("hermes".into()));
@@ -1132,9 +1378,9 @@ mod tests {
             "print('hermes_cli.main')".to_string(),
             format!("'''{original}'''"),
             original.lines().map(|line| format!("# {line}\n")).collect(),
-            original.replace("/Users/REDACTED", "/Users/has'quote"),
-            original.replace("/Users/REDACTED", r"/Users/has\escape"),
-            original.replacen("/Users/REDACTED", "/different/root", 1),
+            original.replace("/opt/hermes", "/opt/has'quote"),
+            original.replace("/opt/hermes", r"/opt/has\escape"),
+            original.replacen("/opt/hermes", "/different/root", 1),
         ] {
             argv[3] = code;
             assert_eq!(hermes_installer_agent_name(&argv), None);
@@ -3244,5 +3490,67 @@ Which framework should we use?\n\
     fn visible_claude_prompt_box_is_idle() {
         let screen = "Task complete.\n─────────────\n❯ \n─────────────";
         assert_eq!(detect_claude(screen), AgentState::Idle);
+    }
+
+    #[test]
+    fn gemini_and_generic_cli_yes_no_prompts_are_blocked() {
+        for prompt in [
+            "Do you want to proceed?",
+            "Do you want to proceed?\nYes / No",
+            "Allow execution of rm? (y/n)",
+            "Continue? [y/N]",
+            "Overwrite file? [Y/n]",
+            "Proceed? (y/n)",
+            "Confirm action?\nYes / No",
+            "│ Allow execution? │\n│ Yes / No │\n╰──────────────────╯",
+        ] {
+            assert_eq!(detect_gemini(prompt), AgentState::Blocked, "{prompt}");
+        }
+
+        for agent in [
+            Agent::Pi,
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Cursor,
+            Agent::Antigravity,
+            Agent::OpenCode,
+            Agent::GithubCopilot,
+            Agent::Kiro,
+            Agent::Droid,
+            Agent::Amp,
+            Agent::Grok,
+            Agent::Hermes,
+            Agent::Kilo,
+            Agent::Qodercli,
+        ] {
+            for prompt in [
+                "Allow this operation? (y/n)",
+                "Continue? [y/N]",
+                "Overwrite config? [Y/n]",
+                "Proceed? (y/n)",
+                "Confirm action?\nYes / No",
+                "Do you want to proceed?\n❯ 1. Yes\n  2. No",
+            ] {
+                let detection = detect_agent(Some(agent), prompt);
+                assert_eq!(
+                    detection.state,
+                    AgentState::Blocked,
+                    "{agent:?} missed prompt: {prompt}"
+                );
+                assert!(
+                    detection.visible_blocker,
+                    "{agent:?} should mark live yes/no prompt as visible_blocker: {prompt}"
+                );
+            }
+        }
+
+        for prose in [
+            "The docs mention [y/N] and (y/n) prompts.",
+            "The form has Yes / No radio buttons.",
+            "Continue? [y/N]\n\n❯ ",
+        ] {
+            assert_ne!(detect_gemini(prose), AgentState::Blocked, "{prose}");
+            assert_ne!(detect_pi(prose), AgentState::Blocked, "{prose}");
+        }
     }
 }

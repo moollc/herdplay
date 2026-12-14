@@ -22,6 +22,11 @@ pub(super) fn has_visible_blocker(content: &str) -> bool {
         .join(" ")
         .to_ascii_lowercase();
     let lower = content.to_ascii_lowercase();
+    let generic_yes_no = !has_visible_idle(content)
+        && !recent_lines(content)
+            .next()
+            .is_some_and(|line| matches!(line, ">" | "›" | "❯"))
+        && super::super::has_live_yes_no_prompt(content);
     dialog
         || (trust.contains("do you trust the contents of this project?")
             && trust.contains("yes, i trust this folder")
@@ -29,6 +34,7 @@ pub(super) fn has_visible_blocker(content: &str) -> bool {
         || (lower.contains("requesting permission for:")
             && (lower.contains("do you want to proceed?")
                 || (lower.contains("tab amend") && lower.contains("edit command"))))
+        || generic_yes_no
 }
 
 pub(super) fn has_visible_working(content: &str) -> bool {

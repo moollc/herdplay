@@ -37,7 +37,7 @@ fn detect_with_confidence(content: &str) -> (AgentState, bool) {
         return (AgentState::Idle, true);
     }
 
-    if has_live_blocked_form(content) {
+    if has_visible_blocker(content) {
         return (AgentState::Blocked, false);
     }
 
@@ -59,15 +59,71 @@ fn detect_with_confidence(content: &str) -> (AgentState, bool) {
 }
 
 pub(super) fn has_visible_blocker(content: &str) -> bool {
+    if has_live_blocked_form(content) {
+        return true;
+    }
+    if has_prompt_box(content) {
+        return false;
+    }
     let lower = content.to_lowercase();
-    has_live_blocked_form(content)
-        || lower.contains("do you want to proceed?")
-            && has_claude_yes_no_choice(content)
-            && (lower.contains("bash command")
-                || lower.contains("bash(")
-                || lower.contains("contains expansion")
-                || lower.contains("tab to amend")
-                || lower.contains("ctrl+e to explain"))
+    let permission_question = (lower.contains("do you want to proceed?")
+        || lower.contains("would you like to proceed?")
+        || lower.contains("do you want to make this edit")
+        || lower.contains("do you want to create")
+        || lower.contains("do you want to allow this connection?"))
+        && (has_claude_yes_no_choice(content) || ends_with_permission_question(content))
+        && !has_working_chrome_after_confirmation(content);
+    permission_question
+        || (!has_trailing_working_chrome(content) && super::super::has_live_yes_no_prompt(content))
+}
+
+fn ends_with_permission_question(content: &str) -> bool {
+    content
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("esc to cancel"))
+        .is_some_and(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.ends_with("do you want to proceed?")
+                || lower.ends_with("would you like to proceed?")
+        })
+}
+
+fn has_working_chrome_after_confirmation(content: &str) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    let Some(last_blocker_line) = lines.iter().rposition(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("do you want to proceed?")
+            || lower.contains("would you like to proceed?")
+            || lower.contains("do you want to make this edit")
+            || lower.contains("do you want to create")
+            || lower.contains("do you want to allow this connection?")
+            || lower.contains("esc to cancel")
+    }) else {
+        return false;
+    };
+    has_working_signal_in_slice(&lines[last_blocker_line + 1..])
+}
+
+fn has_trailing_working_chrome(content: &str) -> bool {
+    let lines: Vec<&str> = content
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(4)
+        .collect();
+    let forward: Vec<&str> = lines.into_iter().rev().collect();
+    has_working_signal_in_slice(&forward)
+}
+
+fn has_working_signal_in_slice(lines: &[&str]) -> bool {
+    let text = lines.join("\n");
+    let lower = text.to_ascii_lowercase();
+    lower.contains("esc to interrupt")
+        || lower.contains("ctrl+c to interrupt")
+        || has_running_status_line(&text)
+        || has_spinner_activity(&text)
 }
 
 pub(in crate::detect) fn has_working_chrome(content: &str) -> bool {
@@ -187,6 +243,7 @@ fn has_claude_blocked_prompt(content: &str, lower_content: &str) -> bool {
         || lower_content.contains("review your answers")
         || lower_content.contains("skip interview and plan immediately")
         || (has_selection_prompt(content) && has_claude_yes_no_choice(content))
+        || super::super::has_live_yes_no_prompt(content)
 }
 
 fn has_live_blocked_form(content: &str) -> bool {
@@ -383,12 +440,19 @@ fn has_claude_yes_no_choice(content: &str) -> bool {
             .trim_start_matches('❯')
             .trim_start()
             .to_lowercase();
+        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
         trimmed == "yes"
             || trimmed == "no"
             || trimmed.starts_with("1. yes")
             || trimmed.starts_with("2. no")
             || trimmed.starts_with("yes, and ")
             || trimmed.starts_with("no, and tell claude")
+            || trimmed.starts_with("[y] yes")
+            || trimmed.starts_with("[n] no")
+            || matches!(
+                collapsed.as_str(),
+                "yes no" | "yes / no" | "yes/no" | "(yes / no)" | "[yes] [no]"
+            )
     })
 }
 
@@ -721,6 +785,34 @@ mod tests {
         ] {
             assert_eq!(detect(&screen), AgentState::Idle, "{screen}");
             assert!(!has_visible_blocker(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn claude_yes_no_and_edit_approval_prompts_are_visible_blockers() {
+        for screen in [
+            "Edit file src/main.rs\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, allow all edits during this session\n  3. No\nEsc to cancel",
+            "✻ Editing… (esc to interrupt)\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No",
+            "Do you want to proceed?\nYes / No",
+            "Allow execution of ls? (y/n)",
+            "Continue? [y/N]",
+            "Overwrite existing file? [Y/n]",
+            "Proceed? (y/n)",
+            "Confirm tool call?\nYes / No",
+        ] {
+            assert_eq!(detect(screen), AgentState::Blocked, "{screen}");
+            assert!(has_visible_blocker(screen), "{screen}");
+        }
+
+        let prompt_box = "────────────────\n❯ \n────────────────";
+        for non_blocked in [
+            format!("Allow execution? (y/n)\n{prompt_box}"),
+            format!("The docs mention [y/N] and Yes / No options.\n{prompt_box}"),
+            "The docs mention [y/N] prompts.".to_string(),
+            "The form has Yes / No radio buttons.".to_string(),
+        ] {
+            assert_ne!(detect(&non_blocked), AgentState::Blocked, "{non_blocked}");
+            assert!(!has_visible_blocker(&non_blocked), "{non_blocked}");
         }
     }
 }

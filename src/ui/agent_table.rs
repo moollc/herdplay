@@ -1740,6 +1740,40 @@ mod tests {
     }
 
     #[test]
+    fn detected_yes_no_prompt_shows_as_a_decision_in_the_panel() {
+        let (mut state, _) = state_with_a_docked_and_a_set_down_agent();
+        let detection = crate::detect::detect_agent(
+            Some(crate::detect::Agent::Claude),
+            "Edit file src/main.rs\nDo you want to proceed?\n❯ 1. Yes\n  2. No",
+        );
+        assert_eq!(detection.state, AgentState::Blocked);
+        assert!(detection.visible_blocker);
+        let now = std::time::Instant::now();
+        for terminal in state.terminals.values_mut() {
+            terminal.report_turn(
+                crate::detect::Agent::Claude,
+                crate::turn_reporting::TurnEvent::Started,
+                1,
+                None,
+            );
+            terminal.set_detected_state_with_reason_at(
+                Some(crate::detect::Agent::Claude),
+                detection.state,
+                None,
+                detection.visible_blocker,
+                detection.visible_idle,
+                detection.visible_working,
+                false,
+                now,
+            );
+        }
+        for entry in &agent_panel_entries(&state) {
+            assert_eq!(entry.state, AgentState::Blocked);
+            assert_eq!(cell_texts(&state, entry)[COL_SUMMARY], "decision needed");
+        }
+    }
+
+    #[test]
     fn stopped_reason_is_the_task_for_docked_and_hidden_agents() {
         let (mut state, _) = state_with_a_docked_and_a_set_down_agent();
         for terminal in state.terminals.values_mut() {

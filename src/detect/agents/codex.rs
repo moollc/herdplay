@@ -37,8 +37,7 @@ pub(super) fn detect(content: &str) -> AgentState {
 }
 
 pub(super) fn has_visible_blocker(content: &str) -> bool {
-    let lower = content.to_lowercase();
-    has_codex_strong_blocked_prompt(&lower)
+    has_codex_strong_blocked_prompt(content)
         || has_startup_chooser(content)
         || has_mention_picker(content)
 }
@@ -87,11 +86,56 @@ fn has_codex_visible_working_without_prompt(content: &str) -> bool {
             .is_some_and(codex_live_working_line)
 }
 
-fn has_codex_strong_blocked_prompt(lower_content: &str) -> bool {
-    lower_content.contains("press enter to confirm or esc to cancel")
+fn has_codex_strong_blocked_prompt(content: &str) -> bool {
+    let lower_content = content.to_lowercase();
+    if lower_content.contains("press enter to confirm or esc to cancel")
         || lower_content.contains("enter to submit answer")
         || lower_content.contains("enter to submit all")
         || lower_content.contains("allow command?")
+    {
+        return true;
+    }
+
+    if has_codex_current_prompt(content) {
+        return false;
+    }
+
+    let live = codex_live_modal_lines(content);
+    let action_required = live.iter().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower.starts_with("[ ! ] action required") || lower.starts_with("[!] action required")
+    });
+    if action_required {
+        return true;
+    }
+
+    let normalized = normalize_lines(&live);
+    normalized.contains("press enter to confirm or esc to cancel")
+        || normalized.contains("enter to submit answer")
+        || normalized.contains("enter to submit all")
+        || normalized.contains("allow command?")
+        || normalized.contains("would you like to run the following command?")
+        || normalized.contains("would you like to make the following edits?")
+        || normalized.contains("1. yes, proceed (y)")
+        || super::super::has_live_yes_no_prompt(content)
+}
+
+fn codex_live_modal_lines(content: &str) -> Vec<&str> {
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with(['■', '✗', '✓'])
+                || trimmed.starts_with("─ Worked for ")
+                || (trimmed.starts_with('•') && !codex_working_status_line(line))
+        })
+        .map_or(0, |idx| idx + 1);
+    lines[start..]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect()
 }
 
 fn has_startup_chooser(content: &str) -> bool {
@@ -226,12 +270,24 @@ fn codex_current_prompt_region(content: &str) -> Option<(Vec<&str>, usize)> {
 }
 
 fn codex_prompt_line(line: &str) -> bool {
+    if is_codex_selection_line(line) {
+        return false;
+    }
     line == "›"
         || line.starts_with("› ")
         || line
             .strip_prefix('›')
             .and_then(|tail| tail.chars().next())
             .is_some_and(|c| matches!(c, '⠁' | '⠂' | '⠄' | '⠈' | '⠐' | '⠠' | '⡀' | '⢀'))
+}
+
+fn is_codex_selection_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("› ") else {
+        return false;
+    };
+    let trimmed = rest.trim_start();
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && trimmed[digits..].starts_with(". ")
 }
 
 fn codex_block_marker_line(line: &str) -> bool {
@@ -374,6 +430,36 @@ mod tests {
             let screen = format!("{prefix}Reconnect failed — check the endpoint, then relaunch (4s)\n\n› Ask Codex to do anything");
             assert_eq!(detect(&screen), AgentState::Idle);
             assert!(!has_visible_working(&screen));
+        }
+    }
+
+    #[test]
+    fn codex_yes_no_approval_variants_are_visible_blockers() {
+        for screen in [
+            "Would you like to run the following command?",
+            "1. Yes, proceed (y)",
+            "› 1. Yes, proceed (y)",
+            "Would you like to run the following command?\n\n$ git status\n\n› 1. Yes, proceed (y)\n  2. No",
+            "Would you like to run the following command?\n\n› 1. Yes, proceed (y)\n  Press enter to confirm or\n  esc to cancel",
+            "Press enter to confirm or esc to cancel",
+            "[ ! ] Action Required",
+            "[ ! ] Action Required\nWould you like to run the following command?\n› 1. Yes, proceed (y)",
+            "Allow command execution? (y/n)",
+            "Continue? [y/N]",
+            "Overwrite file? [Y/n]",
+            "Confirm action?\nYes / No",
+        ] {
+            assert_eq!(detect(screen), AgentState::Blocked, "{screen}");
+            assert!(has_visible_blocker(screen), "{screen}");
+        }
+
+        for idle_screen in [
+            "• Discussed [ ! ] Action Required and 1. Yes, proceed (y) in notes.\n\n› Ask Codex to do anything",
+            "› Explain what '[ ! ] Action Required' means",
+            "• Ran echo 'Continue? [y/N]'\n\n› ",
+        ] {
+            assert_eq!(detect(idle_screen), AgentState::Idle, "{idle_screen}");
+            assert!(!has_visible_blocker(idle_screen), "{idle_screen}");
         }
     }
 }

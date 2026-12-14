@@ -731,6 +731,16 @@ mod tests {
             )
         }
 
+        fn task_titled(&self, title: &str) -> TaskRef {
+            let rows = &self.app.state.tasks.tasks.as_ref().unwrap().rows;
+            let (index, row) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.title == title)
+                .unwrap();
+            TaskRef::of(index, row)
+        }
+
         fn file_marks(&self) -> Vec<String> {
             let doc: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&self.file).unwrap()).unwrap();
@@ -907,7 +917,8 @@ mod tests {
             .runtimes
             .insert(fx.agent, runtime);
         fx.agent_rx = input;
-        fx.app.start_task(&fx.task(1));
+        let second = fx.task_titled("second");
+        fx.app.start_task(&second);
         fx.expect_prompt("second prompt").await;
         fx.pane_state(AgentState::Working);
         fx.pane_state(AgentState::Idle);

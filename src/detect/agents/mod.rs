@@ -52,7 +52,16 @@ pub(super) fn detect(agent: Agent, screen_content: &str) -> AgentDetection {
     }
 
     let stopped = super::stopped_error_reason(Some(agent), screen_content).is_some();
-    if stopped {
+    if stopped
+        || (state != AgentState::Blocked
+            && !matches!(
+                agent,
+                Agent::Kimi | Agent::Claude | Agent::Codex | Agent::Antigravity | Agent::Gemini
+            )
+            && !has_visible_idle(agent, screen_content, state)
+            && !ends_with_idle_prompt_or_override(agent, screen_content)
+            && super::has_live_yes_no_prompt(screen_content))
+    {
         state = AgentState::Blocked;
     }
     AgentDetection {
@@ -63,6 +72,27 @@ pub(super) fn detect(agent: Agent, screen_content: &str) -> AgentDetection {
         visible_idle: has_visible_idle(agent, screen_content, state),
         visible_working: has_visible_working(agent, screen_content, state),
     }
+}
+
+fn ends_with_idle_prompt_or_override(agent: Agent, content: &str) -> bool {
+    let last = content
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    if last.is_some_and(|line| matches!(line, ">" | "›" | "❯")) {
+        return true;
+    }
+    if agent == Agent::Qodercli {
+        let lower = content.to_ascii_lowercase();
+        if lower.contains("press ctrl+c again to exit")
+            || lower.contains("press ctrl+d again to exit")
+            || lower.contains("press esc again to rewind")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Ambiguity is opt-in per agent, like the `visible_*` flags: a detector must
@@ -97,8 +127,9 @@ fn has_visible_blocker(agent: Agent, content: &str, state: AgentState) -> bool {
         Agent::Codex => codex::has_visible_blocker(content),
         Agent::Kimi => kimi::has_visible_blocker(content),
         Agent::Antigravity => antigravity::has_visible_blocker(content),
-        Agent::Kiro => kiro::has_visible_blocker(content),
-        _ => false,
+        Agent::Kiro => kiro::has_visible_blocker(content) || super::has_live_yes_no_prompt(content),
+        Agent::Gemini => false,
+        _ => super::has_live_yes_no_prompt(content),
     }
 }
 

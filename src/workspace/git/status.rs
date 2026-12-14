@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn git_status_snapshot_reports_worktree_state_changes() {
         let root = temp_test_dir("worktree-state");
-        run_git(&root, &["init"]);
+        run_git(&root, &["init", "--template="]);
         run_git(&root, &["config", "user.email", "test@example.com"]);
         run_git(&root, &["config", "user.name", "Test User"]);
         std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
@@ -492,7 +492,14 @@ mod tests {
         let root = temp_test_dir("reftable-fingerprint");
         let root_arg = root.to_string_lossy().to_string();
         let output = std::process::Command::new("git")
-            .args(["init", "--ref-format=reftable", "-b", "main", &root_arg])
+            .args([
+                "init",
+                "--template=",
+                "--ref-format=reftable",
+                "-b",
+                "main",
+                &root_arg,
+            ])
             .output()
             .unwrap();
         if !output.status.success() {
@@ -524,8 +531,8 @@ mod tests {
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let remote_arg = remote.to_string_lossy().to_string();
-        run_git(&base, &["init", "--bare", &remote_arg]);
-        run_git(&repo, &["init"]);
+        run_git(&base, &["init", "--bare", "--template=", &remote_arg]);
+        run_git(&repo, &["init", "--template="]);
         run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
         run_git(&repo, &["config", "user.name", "Herdr Test"]);
         run_git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
@@ -551,7 +558,7 @@ mod tests {
         let repo = base.join("repo");
         let checkout = base.join("checkout");
         std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init"]);
+        run_git(&repo, &["init", "--template="]);
         run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
         run_git(&repo, &["config", "user.name", "Herdr Test"]);
         run_git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
@@ -602,7 +609,7 @@ mod tests {
         let repo = base.join("repo");
         let checkout = base.join("checkout");
         std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init"]);
+        run_git(&repo, &["init", "--template="]);
         run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
         run_git(&repo, &["config", "user.name", "Herdr Test"]);
         run_git(&repo, &["commit", "--allow-empty", "-m", "initial"]);

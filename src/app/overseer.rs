@@ -5702,6 +5702,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detected_yes_no_prompt_wakes_space_overseer_with_decision_needed() {
+        let (mut app, panes, _bus, now) = staffed().await;
+        let birch_id = panes["birch"].1.clone();
+        let alder_id = panes["alder"].1.clone();
+        {
+            let worker = app.state.terminals.get_mut(&birch_id).unwrap();
+            worker.report_turn(
+                Agent::Codex,
+                crate::turn_reporting::TurnEvent::Started,
+                1,
+                None,
+            );
+            worker.set_detected_state_with_reason_at(
+                Some(Agent::Codex),
+                AgentState::Working,
+                None,
+                false,
+                false,
+                true,
+                false,
+                now,
+            );
+        }
+        app.collect_overseer_events(now + Duration::from_secs(1));
+
+        for screen in [
+            "[ ! ] Action Required\nWould you like to run the following command?\n› 1. Yes, proceed (y)",
+            "Allow execution of git push? (y/n)",
+        ] {
+            let detection = crate::detect::detect_agent(Some(Agent::Codex), screen);
+            assert_eq!(detection.state, AgentState::Blocked, "{screen}");
+            assert!(detection.visible_blocker, "{screen}");
+            let worker = app.state.terminals.get_mut(&birch_id).unwrap();
+            worker.set_detected_state_with_reason_at(
+                Some(Agent::Codex),
+                detection.state,
+                None,
+                detection.visible_blocker,
+                detection.visible_idle,
+                detection.visible_working,
+                false,
+                now + Duration::from_secs(2),
+            );
+            assert_eq!(worker.state, AgentState::Blocked, "{screen}");
+            app.collect_overseer_events(now + Duration::from_secs(3));
+            let text = collected_text(&app, &alder_id, &birch_id.to_string())
+                .expect("space overseer must wake on detected yes/no blocker");
+            assert!(text.ends_with("blocked: decision needed"), "{text}");
+
+            // Return to working before testing the next prompt shape.
+            let worker = app.state.terminals.get_mut(&birch_id).unwrap();
+            worker.set_detected_state_with_reason_at(
+                Some(Agent::Codex),
+                AgentState::Working,
+                None,
+                false,
+                false,
+                true,
+                false,
+                now + Duration::from_secs(4),
+            );
+            app.collect_overseer_events(now + Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test]
     async fn situation_file_names_the_decision_for_a_blocked_pane_without_reason() {
         let (mut app, chief_pane, _chief_id, _rx) = setup();
         let now = Instant::now();

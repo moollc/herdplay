@@ -126,11 +126,18 @@ mod tests {
             );
             assert!(result.unwrap_err().to_string().contains(socket_name));
             assert_eq!(socket_file_identity(&path).unwrap(), identity);
-            let _client = UnixStream::connect(&path).unwrap();
+            let client = UnixStream::connect(&path).unwrap();
             listener.accept().unwrap();
 
+            drop(client);
             drop(listener);
-            prepare_socket_path(&path, |_| String::new()).unwrap();
+            // Test stale socket cleanup independently of listener teardown timing.
+            prepare_socket_path_with_probe(
+                &path,
+                |_| String::new(),
+                |_| Err(io::ErrorKind::ConnectionRefused.into()),
+            )
+            .unwrap();
             assert!(!path.exists());
             let _retry = UnixListener::bind(&path).unwrap();
         }
