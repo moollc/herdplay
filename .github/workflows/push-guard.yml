@@ -1,0 +1,16 @@
+name: push guard
+
+# Runs the owner's shared git rules on every push to any branch or tag. The rules live in moollc/moostack.
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    uses: moollc/moostack/.github/workflows/guard.yml@main
+    secrets:
+      personal-patterns: ${{ secrets.GUARD_PERSONAL_PATTERNS }}
