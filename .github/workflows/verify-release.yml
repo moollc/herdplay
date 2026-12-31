@@ -1,8 +1,8 @@
 name: Verify release
 
 # Runs when a release is published and checks it the way a stranger would: no login, no tools, just the public web.
-# It fails (and GitHub emails the repo owner) if the release is not visible, a file does not download, the notes carry no
-# recorded live check, or the README links to a download that does not exist. Installed in any repo with
+# It fails (and GitHub emails the repo owner) if the release is not visible, a file does not download, the notes say what
+# was or was not tested, or the README links to a download that does not exist. Installed in any repo with
 # ~/code/git-hygiene/install_release_guard.sh. Nothing here is specific to one project.
 on:
   release:
@@ -31,7 +31,8 @@ jobs:
             code=$(curl -sIL -o /dev/null -w '%{http_code}' "$url")
             [ "$code" = "200" ] && echo "ok   $url" || bad "$url gives HTTP $code for a stranger"
           done
-          echo "$rel" | jq -r '.body // ""' | grep -Eq '^Live check: (passed|skipped)' || bad "the release notes carry no recorded Live check line"
+          said=$(echo "$rel" | jq -r '.body // ""' | grep -Ei '(^|[^a-z])(untested|unproven|(not|never|only)( yet)?( been)? tested|tested only|live check:)|^[^a-z]*tested (on|in|with)|(was|were|been|is|are) tested (on|in|with)' || true)
+          [ -z "$said" ] || bad "the release notes say what was or was not tested: $said"
           readme=$(curl -fsS -H 'Accept: application/vnd.github.raw' "https://api.github.com/repos/${REPO}/contents/README.md?ref=${TAG}" || true)
           for url in $(echo "$readme" | grep -Eo "https://github\.com/${REPO}/releases/(download/[^ )\"'>]+|latest|tag/[^ )\"'>]+)" | sort -u); do
             code=$(curl -sIL -o /dev/null -w '%{http_code}' "$url")

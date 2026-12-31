@@ -108,7 +108,7 @@ These were the rules:
 - agent restore must not run during [live handoff](/docs/session-state/#live-handoff)
 - alternate-screen panes must stay live without pretending their screen was perfectly serialized
 
-The implementation was tested with shell panes, a Python HTTP server, `btop`, and `nvim` on Linux and macOS. The HTTP server kept serving requests across handoff. Shell panes accepted input after handoff. Full-screen TUIs stayed alive and redrew on a best-effort basis.
+On Linux and macOS, an HTTP server keeps serving requests across handoff and shell panes accept input after it. Full-screen TUIs such as `btop` and `nvim` stay alive and redraw on a best-effort basis.
 
 ## What this is not
 

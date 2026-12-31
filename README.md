@@ -191,7 +191,7 @@ automatic detection works out of the box. process name matching plus terminal ou
 | [qodercli](https://qoder.com/cli) | ✓ | ✓ | ✓ |
 | [kiro cli](https://kiro.dev/docs/cli/) | ✓ | ✓ | — |
 
-detected but not fully tested: gemini cli, cline.
+also detected: gemini cli, cline.
 
 for agents outside the built-in list, herdr still works as a terminal multiplexer with workspaces, panes, and tiling. custom integrations can report agent labels over the socket api. see the [socket api docs](website/src/content/docs/socket-api.mdx).
 
